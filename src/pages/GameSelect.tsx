@@ -53,7 +53,7 @@ const GAMES = [
     to: '/snakes-and-ladders',
     title: 'Snakes & Ladders',
     description: 'Roll the die, climb up, slide down — first to 100',
-    meta: '2–4 players · bots',
+    meta: '2–4 players · bots · online',
     icon: (
       <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden>
         <g stroke="#3A4050" strokeWidth="1.8" strokeLinecap="round">

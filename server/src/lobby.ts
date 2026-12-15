@@ -20,18 +20,28 @@
 // Identity: players pick a single letter; the server adds a random 4-digit
 // tag. Besides the FIFO queue, a player may challenge a specific lobby player
 // by tag — rate limited per sender and per target.
+//
+// Games: each game has its own room (and so its own instance of this class)
+// — Dots & Boxes in 'global', Snakes & Ladders in 'snakes'. Everything above
+// is shared; only the game itself differs. In Snakes & Ladders the client
+// asks to roll and the server rolls the dice, so nobody can pick their roll.
 
 import { Server } from 'partyserver';
 import type { Connection, ConnectionContext } from 'partyserver';
 import { chooseMove } from '../../src/game/bot';
 import { applyMove, newGame } from '../../src/game/engine';
 import type { Edge, GameState, PlayerId } from '../../src/game/engine';
+import { applyRoll, newGame as newSnlGame, rollDice } from '../../src/games/snakes/engine';
+import type { SnlState } from '../../src/games/snakes/engine';
 import { clientMessageSchema } from './schema';
 import {
   CHALLENGE_COOLDOWN_MS,
   CHALLENGE_MAX,
   CHALLENGE_WINDOW_MS,
   RECONNECT_GRACE_MS,
+  ROOMS,
+  SNL_ONLINE_RULES,
+  SNL_TURN_MS,
   TURN_MS,
 } from '../../src/shared/protocol';
 import type {
@@ -41,6 +51,7 @@ import type {
   PublicPlayer,
   ServerMessage,
 } from '../../src/shared/protocol';
+import { parseSnlState } from '../../src/shared/snlState';
 import { deserializeState, serializeState } from '../../src/shared/state';
 import { parseInitial, randomTag } from './names';
 
@@ -54,6 +65,10 @@ const TOKEN_RE = /^[A-Za-z0-9-]{16,64}$/;
 const MATCH_KEY = 'match:'; // storage key prefix: one record per live match
 
 type ClientStatus = 'idle' | 'queued' | 'offered' | 'playing';
+
+type AnyState = GameState | SnlState;
+const isSnl = (s: AnyState): s is SnlState => 'positions' in s;
+const freshLike = (s: AnyState): AnyState => (isSnl(s) ? newSnlGame(2, SNL_ONLINE_RULES) : newGame());
 
 interface ClientInfo {
   id: string;
@@ -89,8 +104,8 @@ interface Seat {
 
 interface Match {
   id: string;
-  seats: [Seat, Seat]; // seats[0] plays Red (side 0)
-  state: GameState;
+  seats: [Seat, Seat]; // seats[0] plays Red (side 0) and moves first
+  state: AnyState;
   rematchVotes: Set<string>; // tokens (or ids) of players who want a rematch
   turnTimer: ReturnType<typeof setTimeout> | null;
   turnDeadline: number | null; // epoch ms, null when paused / over
@@ -103,7 +118,7 @@ interface StoredMatch {
   // Index = side (0 plays Red). Only matches where both seats carry a token
   // are stored: nobody else could ever claim a seat back.
   seats: [StoredSeat, StoredSeat];
-  state: NetState;
+  state: NetState | SnlState; // SnlState is plain JSON already
   rematchVotes: string[]; // tokens
   turnDeadline: number | null; // absolute epoch ms
   savedAt: number;
@@ -212,7 +227,7 @@ export class Lobby extends Server {
         { token: a.token, me: a.me, awayUntil: a.awayUntil },
         { token: b.token, me: b.me, awayUntil: b.awayUntil },
       ],
-      state: serializeState(m.state),
+      state: isSnl(m.state) ? m.state : serializeState(m.state),
       rematchVotes: [...m.rematchVotes],
       turnDeadline: m.turnDeadline,
       savedAt: Date.now(),
@@ -268,9 +283,12 @@ export class Lobby extends Server {
     if (!Array.isArray(r.seats) || r.seats.length !== 2) return null;
     const seats = r.seats.map(parseStoredSeat);
     if (!seats[0] || !seats[1] || seats[0].token === seats[1].token) return null;
-    let state: GameState;
+    let state: AnyState;
     try {
-      state = deserializeState(r.state as NetState);
+      state =
+        r.state && typeof r.state === 'object' && 'positions' in r.state
+          ? parseSnlState(r.state)
+          : deserializeState(r.state as NetState);
     } catch {
       return null;
     }
@@ -427,6 +445,8 @@ export class Lobby extends Server {
         return this.answerOffer(c, msg.accept);
       case 'move':
         return this.playMove(c, msg.edge);
+      case 'roll':
+        return this.playRoll(c);
       case 'sync':
         return this.resync(c);
       case 'rematch':
@@ -631,7 +651,7 @@ export class Lobby extends Server {
         { id: a, token: ca.token, me: ca.me, awayUntil: null, awayTimer: null },
         { id: b, token: cb.token, me: cb.me, awayUntil: null, awayTimer: null },
       ],
-      state: newGame(),
+      state: this.name === ROOMS.snakes ? newSnlGame(2, SNL_ONLINE_RULES) : newGame(),
       rematchVotes: new Set(),
       turnTimer: null,
       turnDeadline: null,
@@ -654,13 +674,14 @@ export class Lobby extends Server {
     c.status = 'playing';
     c.offerId = null;
     c.matchId = match.id;
-    this.sendTo(id, {
-      t: 'match_start',
-      side,
-      opponent,
-      state: serializeState(match.state),
-      turnMs: this.turnMsLeft(match),
-    });
+    const turnMs = this.turnMsLeft(match);
+    const state = match.state;
+    this.sendTo(
+      id,
+      isSnl(state)
+        ? { t: 'snl_start', side, opponent, state, turnMs }
+        : { t: 'match_start', side, opponent, state: serializeState(state), turnMs }
+    );
   }
 
   private sideOf(m: Match, id: string): PlayerId | -1 {
@@ -689,12 +710,15 @@ export class Lobby extends Server {
   private startTurnTimer(m: Match) {
     this.stopTurnTimer(m);
     if (m.state.over || m.seats.some(isAway)) return;
-    m.turnDeadline = Date.now() + TURN_MS;
+    const ms = isSnl(m.state) ? SNL_TURN_MS : TURN_MS;
+    m.turnDeadline = Date.now() + ms;
     m.turnTimer = setTimeout(() => {
       m.turnTimer = null;
-      if (this.matches.get(m.id) !== m || m.state.over) return;
-      this.commitMove(m, chooseMove(m.state, 'easy'), true);
-    }, TURN_MS);
+      const s = m.state;
+      if (this.matches.get(m.id) !== m || s.over) return;
+      if (isSnl(s)) this.commitRoll(m, true);
+      else this.commitMove(m, chooseMove(s, 'easy'), true);
+    }, ms);
   }
 
   // ── reconnects ───────────────────────────────────────────────────────────
@@ -765,7 +789,7 @@ export class Lobby extends Server {
 
   private playMove(c: ClientInfo, edge: Edge) {
     const m = c.matchId ? this.matches.get(c.matchId) : undefined;
-    if (!m || m.state.over) return;
+    if (!m || m.state.over || isSnl(m.state)) return;
     const side = this.sideOf(m, c.id);
     if (side === -1) return;
     if (m.seats.some(isAway)) {
@@ -781,9 +805,40 @@ export class Lobby extends Server {
     }
   }
 
+  /** Snakes & Ladders: the player whose turn it is asks the server to roll. */
+  private playRoll(c: ClientInfo) {
+    const m = c.matchId ? this.matches.get(c.matchId) : undefined;
+    if (!m || m.state.over || !isSnl(m.state)) return;
+    const side = this.sideOf(m, c.id);
+    if (side === -1) return;
+    if (m.seats.some(isAway)) {
+      this.sendTo(c.id, { t: 'move_rejected', reason: 'opponent_away' });
+      return;
+    }
+    if (m.state.current !== side) {
+      this.sendTo(c.id, { t: 'move_rejected', reason: 'not_your_turn' });
+      return;
+    }
+    this.commitRoll(m, false);
+  }
+
+  /** Roll for whoever's turn it is, restart the clock and send the new state. */
+  private commitRoll(m: Match, auto: boolean) {
+    const s = m.state;
+    if (!isSnl(s)) return;
+    const next = applyRoll(s, rollDice(s.rules.dice));
+    if (next === s) return;
+    m.state = next;
+    this.startTurnTimer(m);
+    this.saveMatch(m);
+    this.sendMatch(m, { t: 'snl_state', state: next, auto, turnMs: this.turnMsLeft(m) });
+  }
+
   /** Apply a validated move, restart the clock and broadcast it. */
   private commitMove(m: Match, edge: Edge, auto: boolean): boolean {
-    const result = applyMove(m.state, edge);
+    const s = m.state;
+    if (isSnl(s)) return false;
+    const result = applyMove(s, edge);
     if (!result) return false;
     m.state = result.next;
     this.startTurnTimer(m);
@@ -802,9 +857,13 @@ export class Lobby extends Server {
 
   private resync(c: ClientInfo) {
     const m = c.matchId ? this.matches.get(c.matchId) : undefined;
-    if (m) {
-      this.sendTo(c.id, { t: 'state', state: serializeState(m.state), turnMs: this.turnMsLeft(m) });
-    }
+    if (!m) return;
+    const s = m.state;
+    const turnMs = this.turnMsLeft(m);
+    this.sendTo(
+      c.id,
+      isSnl(s) ? { t: 'snl_state', state: s, auto: false, turnMs } : { t: 'state', state: serializeState(s), turnMs }
+    );
   }
 
   private rematch(c: ClientInfo) {
@@ -819,8 +878,8 @@ export class Lobby extends Server {
       if (!isAway(other)) this.sendTo(other.id, { t: 'rematch_requested', by: c.me });
       return;
     }
-    // Both agreed: fresh board, colors swapped.
-    m.state = newGame();
+    // Both agreed: fresh board, colors swapped (so the other player starts).
+    m.state = freshLike(m.state);
     m.rematchVotes.clear();
     m.seats.reverse();
     this.startTurnTimer(m);

@@ -13,5 +13,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "../src/shared", "../src/game"]
+  "include": ["src", "../src/shared", "../src/game", "../src/games/snakes/engine.ts"]
 }

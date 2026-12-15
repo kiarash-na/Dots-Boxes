@@ -6,6 +6,19 @@
 // the server's own node_modules.
 
 import type { Edge, PlayerId } from '../game/engine';
+import type { Rules as SnlRules, SnlState } from '../games/snakes/engine';
+
+/**
+ * One lobby (one Durable Object) per game. 'global' predates the other games
+ * and stays the Dots & Boxes room so existing clients keep working.
+ */
+export const ROOMS = { dots: 'global', snakes: 'snakes' } as const;
+export type Room = (typeof ROOMS)[keyof typeof ROOMS];
+export const isRoom = (name: string): name is Room => Object.values(ROOMS).includes(name as Room);
+
+/** Snakes & Ladders online: fixed rules, and a shorter clock (a roll is one click). */
+export const SNL_ONLINE_RULES: SnlRules = { dice: 2, exactFinish: true, bonusRoll: true };
+export const SNL_TURN_MS = 20_000;
 
 /** Time limit for each move in an online match. */
 export const TURN_MS = 30_000;
@@ -30,6 +43,7 @@ export type ClientMessage =
   | { t: 'rematch' } // request / accept a rematch after game over
   | { t: 'leave_match' } // resign / walk away from a match
   | { t: 'challenge'; tag: string } // ask a specific lobby player for a match
+  | { t: 'roll' } // Snakes & Ladders: roll the dice (the server rolls them)
   | { t: 'ping' }; // heartbeat — answered with 'pong', changes nothing else
 
 // ─── Server → Client ────────────────────────────────────────────────────────
@@ -76,6 +90,12 @@ export type ServerMessage =
       turnMs: number | null;
     }
   | { t: 'move_rejected'; reason: string }
+  // Snakes & Ladders matches: the whole (small) state travels every time.
+  // `snl_start` plays the part of match_start; `snl_state` follows every
+  // roll (`auto`: rolled by the server because the turn timed out) and
+  // answers 'sync'.
+  | { t: 'snl_start'; side: PlayerId; opponent: PublicPlayer; state: SnlState; turnMs: number | null }
+  | { t: 'snl_state'; state: SnlState; auto: boolean; turnMs: number | null }
   | { t: 'state'; state: NetState; turnMs: number | null } // answer to 'sync'
   | { t: 'opponent_away'; graceMs: number } // opponent dropped; seat held, clock paused
   | { t: 'opponent_back'; turnMs: number | null } // opponent reconnected in time

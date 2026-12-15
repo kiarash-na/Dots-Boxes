@@ -31,8 +31,8 @@ function sessionToken(): string {
 
 import { PartySocket } from 'partysocket';
 import type { Edge } from '../game/engine';
-import { HEARTBEAT_MS, HEARTBEAT_TIMEOUT_MS } from '../shared/protocol';
-import type { ClientMessage, ServerMessage } from '../shared/protocol';
+import { HEARTBEAT_MS, HEARTBEAT_TIMEOUT_MS, ROOMS } from '../shared/protocol';
+import type { ClientMessage, Room, ServerMessage } from '../shared/protocol';
 
 // 'replaced': this tab's session was taken over by another tab — no reconnects.
 export type ConnectionStatus = 'connecting' | 'open' | 'closed' | 'replaced';
@@ -51,11 +51,11 @@ export class OnlineClient {
   private lastPing = 0;
   private unansweredSince: number | null = null; // first ping since lastReceived
 
-  constructor(initial: string, host?: string) {
+  constructor(initial: string, room: Room = ROOMS.dots, host?: string) {
     this.socket = new PartySocket({
       host: host ?? (import.meta.env.VITE_WS_HOST as string | undefined) ?? DEFAULT_HOST,
       party: 'lobby', // kebab-case of the Durable Object binding name
-      room: 'global', // one global lobby: everyone sees everyone
+      room, // one lobby per game: everyone playing it sees everyone
       query: { token: sessionToken(), initial },
     });
     this.socket.addEventListener('open', () => {
@@ -152,6 +152,9 @@ export class OnlineClient {
   }
   challenge(tag: string) {
     this.sendMsg({ t: 'challenge', tag });
+  }
+  roll() {
+    this.sendMsg({ t: 'roll' });
   }
 
   close() {

@@ -16,7 +16,9 @@ grid; close a square to claim it with your initials. Most boxes wins.
   hard), played as a scored series where the first move alternates every round
 - **Snakes & Ladders**: 2–4 players on one screen, or you against 1–3 bots;
   one or two dice, optional exact finish (overshoot bounces you back off 100)
-  and an extra roll for a 6 / doubles
+  and an extra roll for a 6 / doubles. **Online** too: one-on-one with two
+  dice, the server rolls for you (20 seconds per roll), with the same lobby,
+  challenges, reconnects and bot fallback as Dots & Boxes
 - Online: no accounts — pick a single letter (plus a random 4-digit tag), a
   live lobby, first-come-first-served queue or direct challenges, 30-second
   turns, reconnect within 90 seconds to resume, and a bot game to keep you
@@ -67,11 +69,17 @@ Server (`cd server` first):
 | `npm run dev`            | Local dev server (wrangler) on port 8787        |
 | `npm run typecheck`      | Type-check the server                           |
 | `node test/smoke.mjs`    | E2E test: full match, challenges, reconnects, turn timeout, abuse cases (`SMOKE_SLOW=1` also waits out the 90s grace period) |
+| `node test/snakes.mjs`   | E2E test for Snakes & Ladders online: server-rolled dice, full game, rematch, reconnect (`SMOKE_SLOW=1` adds the 20s auto-roll) |
 | `npm run deploy`         | Deploy to Cloudflare (needs `npx wrangler login`) |
 
 ## How online mode works
 
-One global lobby lives in a single Durable Object. The server is the **single
+Each game has its own lobby, a separate Durable Object (room `global` for
+Dots & Boxes, `snakes` for Snakes & Ladders); the worker refuses any other
+room name. Everything below applies to both. In Snakes & Ladders the client
+only asks to roll — the server rolls the dice, so no one can choose a roll.
+
+The lobby lives in a single Durable Object. The server is the **single
 authority**: it assigns random 4-digit tags, holds the FIFO queue, sends match
 offers (both players must accept within 15s; declining sends you to the back
 of the line with a short cooldown), and validates every move with the same
@@ -136,6 +144,7 @@ src/
 ├── pages/Online.tsx      Online lobby, queue, matchmaking, live matches
 ├── pages/TicTacToe.tsx   Tic-tac-toe start screen and series
 ├── pages/SnakesAndLadders.tsx  Snakes & Ladders local game (people and bots)
+├── pages/SnakesOnline.tsx      Snakes & Ladders online lobby and matches
 ├── components/
 │   ├── online/           Lobby panel, match-offer dialog
 │   ├── GameModes.tsx     Shared mode menu (offline / online / bot) + back links
@@ -152,7 +161,8 @@ server/
 ├── src/lobby.ts          The Lobby Durable Object (presence, queue, matches)
 ├── src/names.ts          Letter validation + random 4-digit tags
 ├── wrangler.jsonc        Cloudflare config
-└── test/smoke.mjs        E2E smoke test
+├── test/smoke.mjs        E2E smoke test
+└── test/snakes.mjs       E2E test for Snakes & Ladders online
 ```
 
 ## Deployment

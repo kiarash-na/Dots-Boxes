@@ -2,6 +2,7 @@
 
 import { routePartykitRequest } from 'partyserver';
 import { Lobby } from './lobby';
+import { isRoom } from '../../src/shared/protocol';
 
 export { Lobby };
 
@@ -16,6 +17,13 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === '/health') return new Response('ok');
+
+    // One lobby per game; any other room name would spin up a stray
+    // Durable Object, so only the known ones are routed.
+    const room = url.pathname.match(/^\/parties\/[^/]+\/([^/?]+)/)?.[1];
+    if (room !== undefined && !isRoom(decodeURIComponent(room))) {
+      return new Response('Not found', { status: 404 });
+    }
 
     // Browsers always send Origin on WebSocket handshakes; only our own
     // frontends (and localhost in dev) may connect.

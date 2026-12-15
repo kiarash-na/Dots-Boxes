@@ -5,6 +5,7 @@ import DotsAndBoxes from './pages/DotsAndBoxes'
 import Online from './pages/Online'
 import TicTacToe from './pages/TicTacToe'
 import SnakesAndLadders from './pages/SnakesAndLadders'
+import SnakesOnline from './pages/SnakesOnline'
 
 export default function App() {
   return (
@@ -15,6 +16,7 @@ export default function App() {
         <Route path="/online" element={<Online />} />
         <Route path="/tic-tac-toe" element={<TicTacToe />} />
         <Route path="/snakes-and-ladders" element={<SnakesAndLadders />} />
+        <Route path="/snakes-and-ladders/online" element={<SnakesOnline />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
       <Toaster position="top-center" />

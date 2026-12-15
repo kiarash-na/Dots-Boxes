@@ -89,7 +89,13 @@ function Toggle({
 
 const sectionLabel = 'mb-3 text-[12px] font-bold uppercase tracking-[0.12em] text-[#8A91A1]';
 
-export default function SnakesStart({ onStart }: { onStart: (seats: SeatSetup[], rules: Rules) => void }) {
+export default function SnakesStart({
+  onStart,
+  onPlayOnline,
+}: {
+  onStart: (seats: SeatSetup[], rules: Rules) => void;
+  onPlayOnline: () => void;
+}) {
   const [mode, setMode] = useState<'menu' | 'offline' | 'bot'>('menu');
   const [count, setCount] = useState(2); // offline: players · bot mode: bots
   const [names, setNames] = useState<string[]>(['', '', '', '']);
@@ -128,11 +134,7 @@ export default function SnakesStart({ onStart }: { onStart: (seats: SeatSetup[],
           way to the top.
         </p>
 
-        <ModeMenu
-          onPick={(m) => m !== 'online' && pick(m)}
-          unavailable={['online']}
-          accent={<Tokens />}
-        />
+        <ModeMenu onPick={(m) => (m === 'online' ? onPlayOnline() : pick(m))} accent={<Tokens />} />
 
         <p className="mt-8 text-center text-[12px] text-[#8A91A1]">10 × 10 board · 2–4 players · first to 100 wins</p>
       </div>

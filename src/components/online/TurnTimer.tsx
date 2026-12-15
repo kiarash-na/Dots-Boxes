@@ -5,10 +5,20 @@ interface TurnTimerProps {
   deadline: number; // epoch ms when the current turn times out
   mine: boolean; // is it the local player's turn?
   color: string; // color of the player to move
+  totalMs?: number; // full length of a turn (bar width)
+  hint?: string; // what happens on timeout
+  labels?: [string, string]; // [mine, theirs]
 }
 
-/** Per-move clock for online matches; on timeout the server plays a random line. */
-export default function TurnTimer({ deadline, mine, color }: TurnTimerProps) {
+/** Per-move clock for online matches; on timeout the server moves for the idle player. */
+export default function TurnTimer({
+  deadline,
+  mine,
+  color,
+  totalMs = TURN_MS,
+  hint = 'A random line is drawn when time runs out',
+  labels = ['Your move', 'Their move'],
+}: TurnTimerProps) {
   const left = useCountdown(deadline);
   const secs = Math.ceil(left / 1000);
   const urgent = secs <= 10;
@@ -16,10 +26,10 @@ export default function TurnTimer({ deadline, mine, color }: TurnTimerProps) {
   return (
     <div className="mt-4" aria-live="polite">
       <div className="flex items-center justify-between text-[12px] font-semibold">
-        <span style={{ color }}>{mine ? 'Your move' : 'Their move'}</span>
+        <span style={{ color }}>{mine ? labels[0] : labels[1]}</span>
         <span
           className={`tabular-nums ${urgent ? 'text-[#B91C1C]' : 'text-[#8A91A1]'}`}
-          title="A random line is drawn when time runs out"
+          title={hint}
         >
           {secs}s
         </span>
@@ -28,7 +38,7 @@ export default function TurnTimer({ deadline, mine, color }: TurnTimerProps) {
         <div
           className="h-full transition-[width] duration-300 ease-linear"
           style={{
-            width: `${Math.min(100, (left / TURN_MS) * 100)}%`,
+            width: `${Math.min(100, (left / totalMs) * 100)}%`,
             background: urgent ? '#FF1E1E' : color,
           }}
         />

@@ -1,106 +1,54 @@
 import { useCallback, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router';
 import ConfirmDialog from '../components/ConfirmDialog';
 import SnakesBoard from '../games/snakes/SnakesBoard';
 import SnakesStart, { Tokens } from '../games/snakes/SnakesStart';
 import { DiceBar, PlayersStrip, WinnerPanel, primaryBtn, secondaryBtn } from '../games/snakes/SnakesTable';
 import { describeMove, rulesLine } from '../games/snakes/text';
-import { DEFAULT_RULES, applyRoll, newGame, rollDice } from '../games/snakes/engine';
-import type { Rules, SnlState } from '../games/snakes/engine';
+import type { Rules } from '../games/snakes/engine';
 import { makePlayers } from '../games/snakes/players';
 import type { SeatSetup, SnlPlayer } from '../games/snakes/players';
-import { useSnakesAnimation } from '../games/snakes/useSnakesAnimation';
-
-const ROLL_MS = 480; // dice shake before the result shows
+import { useLocalSnakes, useRollKey } from '../games/snakes/useLocalSnakes';
 
 export default function SnakesAndLadders() {
+  const navigate = useNavigate();
   const [players, setPlayers] = useState<SnlPlayer[] | null>(null);
-  const [rules, setRules] = useState<Rules>(DEFAULT_RULES);
-  const [game, setGame] = useState<SnlState>(() => newGame(2));
-  const [faces, setFaces] = useState<number[]>([0, 0]);
-  const [rolling, setRolling] = useState(false);
-  const { shown, animating, sliding } = useSnakesAnimation(game);
+  const local = useLocalSnakes();
+  const { game, faces, rolling, busy, animating, shown, sliding, canRoll, roll, reset } = local;
 
   useEffect(() => {
     document.title = 'Snakes & Ladders · Pen & Paper Games';
   }, []);
 
-  const reset = useCallback((count: number, r: Rules) => {
-    setGame(newGame(count, r));
-    setFaces(Array(r.dice).fill(0));
-    setRolling(false);
-  }, []);
-
   const start = useCallback(
     (seats: SeatSetup[], r: Rules) => {
       setPlayers(makePlayers(seats));
-      setRules(r);
-      reset(seats.length, r);
+      reset(
+        seats.map((s) => s.bot),
+        r
+      );
     },
     [reset]
   );
 
-  const quit = useCallback(() => {
-    setPlayers(null);
-    reset(2, DEFAULT_RULES);
-  }, [reset]);
+  const quit = useCallback(() => setPlayers(null), []);
 
-  const busy = rolling || animating;
-  const currentPlayer = players?.[game.current];
-  const botTurn = !!currentPlayer?.bot && !game.over;
-  const canRoll = !!players && !busy && !game.over && !botTurn;
-
-  // Shake the dice, then apply the roll.
-  useEffect(() => {
-    if (!rolling) return;
-    const n = rules.dice;
-    const shake = setInterval(() => setFaces(rollDice(n)), 70);
-    const done = setTimeout(() => {
-      clearInterval(shake);
-      const dice = rollDice(n);
-      setFaces(dice);
-      setRolling(false);
-      setGame((g) => applyRoll(g, dice));
-    }, ROLL_MS);
-    return () => {
-      clearInterval(shake);
-      clearTimeout(done);
-    };
-  }, [rolling, rules.dice]);
-
-  // Bots roll on their own after a short pause.
-  useEffect(() => {
-    if (!botTurn || busy) return;
-    const t = setTimeout(() => setRolling(true), 650);
-    return () => clearTimeout(t);
-  }, [botTurn, busy]);
-
-  // Space or Enter rolls for a human player.
-  useEffect(() => {
-    if (!canRoll) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== ' ' && e.key !== 'Enter') return;
-      const el = e.target as HTMLElement | null;
-      if (el && (el.tagName === 'INPUT' || el.tagName === 'BUTTON' || el.isContentEditable)) return;
-      e.preventDefault();
-      setRolling(true);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [canRoll]);
+  useRollKey(!!players && canRoll, roll);
 
   if (!players) {
     return (
       <main className="min-h-screen bg-white">
-        <SnakesStart onStart={start} />
+        <SnakesStart onStart={start} onPlayOnline={() => navigate('/snakes-and-ladders/online')} />
       </main>
     );
   }
 
+  const currentPlayer = players[game.current];
   const last = game.last;
   const mover = last ? players[last.player] : null;
 
   const message = rolling
-    ? `${currentPlayer?.name} is rolling…`
+    ? `${currentPlayer.name} is rolling…`
     : last && mover
       ? animating
         ? `${mover.name} rolled ${last.roll}`
@@ -108,7 +56,7 @@ export default function SnakesAndLadders() {
       : 'Everyone starts off the board.';
 
   const prompt =
-    !game.over && !busy && currentPlayer
+    !game.over && !busy
       ? currentPlayer.bot
         ? `${currentPlayer.name} rolls next…`
         : last?.again && last.player === game.current
@@ -146,13 +94,13 @@ export default function SnakesAndLadders() {
         <div className="mt-5">
           <DiceBar
             faces={faces}
-            color={(rolling ? currentPlayer?.color : mover?.color) ?? '#10131A'}
+            color={(rolling ? currentPlayer.color : mover?.color) ?? '#10131A'}
             rolling={rolling}
             message={message}
             prompt={prompt}
-            promptColor={currentPlayer?.color}
+            promptColor={currentPlayer.color}
             canRoll={canRoll}
-            onRoll={() => setRolling(true)}
+            onRoll={roll}
           />
         </div>
 
@@ -160,7 +108,16 @@ export default function SnakesAndLadders() {
           <SnakesBoard positions={shown} players={players} current={game.over ? null : game.current} sliding={sliding} />
           {game.over && !animating && (
             <WinnerPanel game={game} players={players}>
-              <button onClick={() => reset(players.length, rules)} autoFocus className={primaryBtn}>
+              <button
+                onClick={() =>
+                  reset(
+                    players.map((p) => p.bot),
+                    game.rules
+                  )
+                }
+                autoFocus
+                className={primaryBtn}
+              >
                 Play again
               </button>
               <button onClick={quit} className={secondaryBtn}>
@@ -171,7 +128,7 @@ export default function SnakesAndLadders() {
         </div>
 
         <footer className="pt-4 text-center text-[11px] text-[#B8BECC]">
-          Space or Enter rolls · {rulesLine(rules)}
+          Space or Enter rolls · {rulesLine(game.rules)}
         </footer>
       </div>
     </main>
