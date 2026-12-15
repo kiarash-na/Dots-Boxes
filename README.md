@@ -5,24 +5,33 @@ is a game picker; each game then offers the same three ways to play — **offlin
 (with someone next to you), **online** (with a random player) and **against a
 bot** — followed by that game's own settings.
 
-**Dots & Boxes** — take turns drawing lines between adjacent dots on a 10×10
-grid; close a square to claim it with your initials. Most boxes wins.
+## Games
 
-- 10 × 10 dots · 81 boxes
-- Classic rule: closing a box grants an extra turn
-- Local two-player: enter two names, share one screen
-- Bot opponent with three difficulties
-- **Tic-tac-toe**: local two-player or vs a bot (easy / medium / unbeatable
-  hard), played as a scored series where the first move alternates every round
-- **Snakes & Ladders**: 2–4 players on one screen, or you against 1–3 bots;
-  one or two dice, optional exact finish (overshoot bounces you back off 100)
-  and an extra roll for a 6 / doubles. **Online** too: one-on-one with two
-  dice, the server rolls for you (20 seconds per roll), with the same lobby,
-  challenges, reconnects and bot fallback as Dots & Boxes
-- Online: no accounts — pick a single letter (plus a random 4-digit tag), a
-  live lobby, first-come-first-served queue or direct challenges, 30-second
-  turns, reconnect within 90 seconds to resume, and a bot game to keep you
-  busy while you wait
+| Game | Offline (one screen) | vs bot | Online | Route |
+| ---- | -------------------- | ------ | ------ | ----- |
+| Dots & Boxes | 2 players | easy / medium / hard | ✓ | `/dots-and-boxes`, `/online` |
+| Tic-tac-toe | 2 players | easy / medium / hard (unbeatable) | coming soon | `/tic-tac-toe` |
+| Snakes & Ladders | 2–4 players | you vs 1–3 bots | ✓ (1 vs 1) | `/snakes-and-ladders`, `/snakes-and-ladders/online` |
+
+**Dots & Boxes** — take turns drawing lines between adjacent dots on a 10×10
+grid (81 boxes); close a square to claim it with your initials and go again.
+Most boxes wins.
+
+**Tic-tac-toe** — three in a row on a 3 × 3 grid, played as a scored series
+where the first move alternates every round.
+
+**Snakes & Ladders** — roll and race to 100; ladders lift you, snakes slide
+you down. Setup options: number of players or bots, one or two dice (two by
+default), *exact roll to finish* (overshooting 100 bounces you back by the
+extra) and *extra roll* on a 6 (one die) or doubles (two dice). Online games
+use two dice with both options on. The board has 8 snakes and 8 ladders, none
+crossing another.
+
+**Online play** — no accounts: pick a single letter (plus a random 4-digit
+tag), then a live lobby per game, a first-come-first-served queue or direct
+challenges, a turn clock (30 s per move in Dots & Boxes, 20 s per roll in
+Snakes & Ladders), reconnect within 90 seconds to resume, and a bot game to
+keep you busy while you wait.
 
 ## Tech stack
 
@@ -51,7 +60,8 @@ npm run dev      # WebSocket server on http://localhost:8787
 ```
 
 Open http://localhost:3000 in two browser windows (one can be incognito),
-pick **Play online** in both, and accept the match offer when it pops up.
+pick the same game and then **Play online** in both, and accept the match
+offer when it pops up.
 
 ## Scripts
 
@@ -83,8 +93,9 @@ The lobby lives in a single Durable Object. The server is the **single
 authority**: it assigns random 4-digit tags, holds the FIFO queue, sends match
 offers (both players must accept within 15s; declining sends you to the back
 of the line with a short cooldown), and validates every move with the same
-`game/engine.ts` the client uses — clients request moves, the server accepts
-or rejects them. No client message is ever relayed verbatim to anyone.
+engine the client uses (`game/engine.ts`, `games/snakes/engine.ts`) — clients
+request moves, the server accepts or rejects them. No client message is ever
+relayed verbatim to anyone.
 
 - **Identity:** each player picks one letter (A–Z); the server adds a random
   4-digit tag (`K #4821`) so players with the same letter can be told apart.
@@ -92,8 +103,9 @@ or rejects them. No client message is ever relayed verbatim to anyone.
   the lobby. Limited to 3 requests a minute, and you can't re-ask the same
   player for 30s after they decline or ignore you. A declined challenge never
   costs anyone their place in the queue.
-- **Turn clock:** each move has a 30-second limit; when it runs out the server
-  draws a random line for that player.
+- **Turn clock:** each move has a 30-second limit in Dots & Boxes (the server
+  then draws a random line for that player) and each roll 20 seconds in
+  Snakes & Ladders (the server then rolls for them).
 - **Reconnects:** every tab sends a secret token with its connection. If a
   player drops mid-match, their seat is held for 90 seconds (the clock pauses);
   coming back in time — even after a page reload — restores the same board,
@@ -116,6 +128,8 @@ or rejects them. No client message is ever relayed verbatim to anyone.
 Anti-abuse measures:
 
 - Server-authoritative move validation (right player, right turn, free edge)
+- Snakes & Ladders dice are rolled on the server, never by the client
+- Only the known lobby rooms are routed; any other room name gets a 404
 - zod schema validation of every incoming message; 8 malformed messages → kick
 - Rate limit: 100 messages / 10s per connection
 - Origin allowlist on the WebSocket handshake (`ALLOWED_ORIGINS`)
@@ -124,7 +138,7 @@ Anti-abuse measures:
 
 Testing the server (from `server/`): with `npm run dev` running,
 `node test/smoke.mjs` covers matches, challenges, reconnects, the heartbeat and
-abuse cases. `node test/restart.mjs` needs no running server: it starts its
+abuse cases, and `node test/snakes.mjs` covers Snakes & Ladders online. `node test/restart.mjs` needs no running server: it starts its
 own `wrangler dev` (port 8791, throwaway storage), kills and restarts it
 mid-match, and checks both players get their game back.
 
@@ -135,18 +149,19 @@ src/
 ├── game/engine.ts        Pure game logic: state, moves, scoring (no React)
 ├── game/bot.ts           Bot strategies (easy / medium / hard)
 ├── games/tictactoe/      Tic-tac-toe: engine, minimax bot, SVG board
-├── games/snakes/         Snakes & Ladders: engine, board, dice, setup screen
-├── shared/               Protocol + state (de)serialization, used by client AND server
+├── games/snakes/         Snakes & Ladders: engine (also run by the server), SVG
+│                         board, dice, setup screen, local-game + animation hooks
+├── shared/               Protocol, rooms + state (de)serialization, used by client AND server
 ├── net/client.ts         Typed WebSocket client (auto-reconnect)
 ├── hooks/useBotGame.ts   Casual bot game while waiting in the queue
 ├── pages/GameSelect.tsx  Home page: pick a game
 ├── pages/DotsAndBoxes.tsx  Dots & Boxes offline / bot game screen
-├── pages/Online.tsx      Online lobby, queue, matchmaking, live matches
+├── pages/Online.tsx      Dots & Boxes online: lobby, queue, matchmaking, live matches
 ├── pages/TicTacToe.tsx   Tic-tac-toe start screen and series
 ├── pages/SnakesAndLadders.tsx  Snakes & Ladders local game (people and bots)
 ├── pages/SnakesOnline.tsx      Snakes & Ladders online lobby and matches
 ├── components/
-│   ├── online/           Lobby panel, match-offer dialog
+│   ├── online/           Lobby panel, match-offer dialog, turn timer (shared by all games)
 │   ├── GameModes.tsx     Shared mode menu (offline / online / bot) + back links
 │   ├── StartScreen.tsx   Dots & Boxes mode picker + player-name entry
 │   ├── Board.tsx         Interactive SVG board
@@ -165,7 +180,34 @@ server/
 └── test/snakes.mjs       E2E test for Snakes & Ladders online
 ```
 
+## Adding a game
+
+1. Put its logic in `src/games/<name>/` (pure engine, no React) and its screen
+   in `src/pages/`.
+2. Add a route in `src/App.tsx` and a card in `src/pages/GameSelect.tsx`.
+3. Start the game's own start screen with `ModeMenu` from
+   `src/components/GameModes.tsx` (pass `unavailable={['online']}` until it
+   has online play) and a `BackButton` to `/`.
+4. Online: add a room to `ROOMS` in `src/shared/protocol.ts`, its messages to
+   the protocol and `server/src/schema.ts`, and branch on the game in
+   `server/src/lobby.ts` the way Snakes & Ladders does (`isSnl`).
+
 ## Deployment
+
+Both halves deploy themselves on every push to `main`:
+
+- **Frontend:** the Vercel project builds and publishes the site (the
+  *Vercel* status on each commit).
+- **Realtime server:** the `dots-boxes` Worker is connected to this repository
+  through Cloudflare Workers Builds and deploys a new production version (the
+  *Workers Builds: dots-boxes* check on each commit).
+
+The two deploy independently, so they can briefly be out of step. The client
+keeps working with an older server: the Snakes & Ladders online page notices
+a server without Snakes & Ladders support and shows a notice instead of a
+match.
+
+To set this up from scratch, or to deploy by hand:
 
 ### Realtime server (Cloudflare)
 
@@ -173,7 +215,8 @@ server/
    `cd server && npx wrangler login`.
 2. In `server/wrangler.jsonc`, set `ALLOWED_ORIGINS` to your frontend's
    origin (comma-separated if several).
-3. `npm run deploy` — note the printed URL
+3. `npm run deploy` (or connect this repository to the Worker in the
+   Cloudflare dashboard with Workers Builds) — note the printed URL
    (`https://dots-boxes-server.<your-subdomain>.workers.dev`).
 
 The free Workers plan (which includes Durable Objects) is more than enough —
