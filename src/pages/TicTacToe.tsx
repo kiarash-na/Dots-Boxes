@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Link } from 'react-router';
-import { ArrowLeft, Bot, Globe, Users } from 'lucide-react';
 import ConfirmDialog from '../components/ConfirmDialog';
+import { BackButton, ModeMenu } from '../components/GameModes';
 import type { Difficulty } from '../game/bot';
 import { BLUE, RED } from '../game/engine';
 import type { Player, PlayerId } from '../game/engine';
@@ -45,7 +44,7 @@ export default function TicTacToe() {
 
   useEffect(() => {
     const prev = document.title;
-    document.title = 'Tic-tac-toe · Dots & Boxes';
+    document.title = 'Tic-tac-toe · Pen & Paper Games';
     return () => {
       document.title = prev;
     };
@@ -314,12 +313,6 @@ function RoundOver({
 
 // ── start screen ──────────────────────────────────────────────────────────
 
-const MODES = [
-  { key: 'offline', icon: Users, title: 'Play offline', description: 'With someone next to you', soon: false },
-  { key: 'bot', icon: Bot, title: 'Play against a bot', description: 'Easy, medium, or unbeatable', soon: false },
-  { key: 'online', icon: Globe, title: 'Play online', description: 'With a random player', soon: true },
-] as const;
-
 const inputClass =
   'w-full border-b-2 border-[#E4E7EE] bg-transparent py-2.5 text-[20px] font-semibold tracking-[-0.01em] text-[#10131A] outline-none transition-colors placeholder:font-normal placeholder:text-[#B8BECC]';
 
@@ -338,21 +331,9 @@ function TicTacToeStart({ onStart }: { onStart: (x: string, o: string, bot?: Dif
 
   const back =
     mode === 'menu' ? (
-      <Link
-        to="/"
-        className="mb-8 flex w-fit items-center gap-1.5 text-[13px] font-bold text-[#8A91A1] transition-colors hover:text-[#10131A]"
-      >
-        <ArrowLeft size={15} strokeWidth={2.5} />
-        All games
-      </Link>
+      <BackButton to="/" label="All games" />
     ) : (
-      <button
-        onClick={() => setMode('menu')}
-        className="mb-8 flex w-fit items-center gap-1.5 text-[13px] font-bold text-[#8A91A1] transition-colors hover:text-[#10131A]"
-      >
-        <ArrowLeft size={15} strokeWidth={2.5} />
-        All modes
-      </button>
+      <BackButton onClick={() => setMode('menu')} label="All modes" />
     );
 
   if (mode === 'menu') {
@@ -367,33 +348,11 @@ function TicTacToeStart({ onStart }: { onStart: (x: string, o: string, bot?: Dif
           Take turns marking the grid — three in a row wins. Play a series and keep score.
         </p>
 
-        <div className="mt-10 space-y-3">
-          {MODES.map(({ key, icon: Icon, title, description, soon }) => (
-            <button
-              key={key}
-              onClick={() => key !== 'online' && setMode(key)}
-              disabled={soon}
-              className="group relative flex w-full items-center gap-4 border border-[#E4E7EE] bg-white px-5 py-4 text-left transition-colors enabled:hover:border-[#10131A] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              <span className="flex h-11 w-11 shrink-0 items-center justify-center bg-[#10131A] text-white">
-                <Icon size={20} strokeWidth={2.2} />
-              </span>
-              <span className="min-w-0">
-                <span className="block text-[16px] font-bold tracking-[-0.01em] text-[#10131A]">{title}</span>
-                <span className="block text-[13px] text-[#8A91A1]">{description}</span>
-              </span>
-              {soon ? (
-                <span className="ml-auto shrink-0 bg-[#F1F3F8] px-2 py-1 text-[10px] font-bold uppercase tracking-[0.12em] text-[#8A91A1]">
-                  Coming soon
-                </span>
-              ) : (
-                <span className="ml-auto shrink-0 transition-transform group-hover:scale-110">
-                  <MiniMarks />
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
+        <ModeMenu
+          onPick={(m) => m !== 'online' && setMode(m)}
+          unavailable={['online']}
+          accent={<MiniMarks />}
+        />
 
         <p className="mt-8 text-center text-[12px] text-[#8A91A1]">3 × 3 grid · three in a row wins</p>
       </div>

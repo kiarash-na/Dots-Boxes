@@ -150,3 +150,19 @@
     transform: scaleX(0);
   }
 }
+/* Snakes & Ladders: die wobble while rolling */
+.die-shake {
+  animation: die-shake 0.16s ease-in-out infinite;
+}
+@keyframes die-shake {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  25% {
+    transform: rotate(-9deg);
+  }
+  75% {
+    transform: rotate(9deg);
+  }
+}

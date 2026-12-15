@@ -1,38 +1,13 @@
 import { useState } from 'react';
-import { ArrowLeft, Bot, Globe, Users } from 'lucide-react';
 import { DIFFICULTIES } from '../game/bot';
 import type { Difficulty } from '../game/bot';
 import { makeInitials } from '../game/engine';
-import MoreGames from './MoreGames';
+import { BackButton, ModeMenu, TwoDots } from './GameModes';
 
 interface StartScreenProps {
   onStart: (redName: string, blueName: string, botDifficulty?: Difficulty) => void;
   onPlayOnline: () => void;
 }
-
-const MODES = [
-  {
-    key: 'offline',
-    icon: Users,
-    title: 'Play offline',
-    description: 'With someone next to you',
-    comingSoon: false,
-  },
-  {
-    key: 'online',
-    icon: Globe,
-    title: 'Play online',
-    description: 'With a random player',
-    comingSoon: false,
-  },
-  {
-    key: 'bot',
-    icon: Bot,
-    title: 'Play against a bot',
-    description: 'Test your skills vs AI',
-    comingSoon: false,
-  },
-] as const;
 
 export default function StartScreen({ onStart, onPlayOnline }: StartScreenProps) {
   const [mode, setMode] = useState<'menu' | 'offline' | 'bot'>('menu');
@@ -54,6 +29,7 @@ export default function StartScreen({ onStart, onPlayOnline }: StartScreenProps)
   if (mode === 'menu') {
     return (
       <div className="mx-auto flex min-h-screen w-full max-w-md flex-col justify-center px-6 py-12">
+        <BackButton to="/" label="All games" />
         {/* Wordmark */}
         <div className="mb-2 flex items-center gap-2">
           <span className="inline-block h-3 w-3 rounded-full bg-[#10131A]" />
@@ -68,45 +44,14 @@ export default function StartScreen({ onStart, onPlayOnline }: StartScreenProps)
           wins.
         </p>
 
-        {/* Mode picker */}
-        <div className="mt-10 space-y-3">
-          {MODES.map(({ key, icon: Icon, title, description, comingSoon }) => (
-            <button
-              key={key}
-              onClick={() => (key === 'online' ? onPlayOnline() : !comingSoon && setMode(key))}
-              disabled={comingSoon}
-              className="group relative flex w-full items-center gap-4 border border-[#E4E7EE] bg-white px-5 py-4 text-left transition-colors enabled:hover:border-[#10131A] disabled:cursor-not-allowed disabled:opacity-60"
-            >
-              <span className="flex h-11 w-11 shrink-0 items-center justify-center bg-[#10131A] text-white">
-                <Icon size={20} strokeWidth={2.2} />
-              </span>
-              <span className="min-w-0">
-                <span className="block text-[16px] font-bold tracking-[-0.01em] text-[#10131A]">
-                  {title}
-                </span>
-                <span className="block text-[13px] text-[#8A91A1]">
-                  {description}
-                </span>
-              </span>
-              {comingSoon ? (
-                <span className="ml-auto shrink-0 bg-[#F1F3F8] px-2 py-1 text-[10px] font-bold uppercase tracking-[0.12em] text-[#8A91A1]">
-                  Coming soon
-                </span>
-              ) : (
-                <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-[#FF1E1E] transition-transform group-hover:scale-125" />
-                  <span className="inline-block h-2.5 w-2.5 rounded-full bg-[#004EFF] transition-transform group-hover:scale-125" />
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
+        <ModeMenu
+          onPick={(m) => (m === 'online' ? onPlayOnline() : setMode(m))}
+          accent={<TwoDots />}
+        />
 
         <p className="mt-8 text-center text-[12px] text-[#8A91A1]">
           10 × 10 dots · 81 boxes · close a box to go again
         </p>
-
-        <MoreGames />
       </div>
     );
   }
@@ -114,14 +59,7 @@ export default function StartScreen({ onStart, onPlayOnline }: StartScreenProps)
   if (mode === 'bot') {
     return (
       <div className="mx-auto flex min-h-screen w-full max-w-md flex-col justify-center px-6 py-12">
-        {/* Back to mode picker */}
-        <button
-          onClick={() => setMode('menu')}
-          className="mb-8 flex w-fit items-center gap-1.5 text-[13px] font-bold text-[#8A91A1] transition-colors hover:text-[#10131A]"
-        >
-          <ArrowLeft size={15} strokeWidth={2.5} />
-          All modes
-        </button>
+        <BackButton onClick={() => setMode('menu')} label="All modes" />
 
         <h1 className="text-[34px] font-extrabold leading-[1.05] tracking-[-0.04em] text-[#10131A]">
           Play against a bot
@@ -204,14 +142,7 @@ export default function StartScreen({ onStart, onPlayOnline }: StartScreenProps)
 
   return (
     <div className="mx-auto flex min-h-screen w-full max-w-md flex-col justify-center px-6 py-12">
-      {/* Back to mode picker */}
-      <button
-        onClick={() => setMode('menu')}
-        className="mb-8 flex w-fit items-center gap-1.5 text-[13px] font-bold text-[#8A91A1] transition-colors hover:text-[#10131A]"
-      >
-        <ArrowLeft size={15} strokeWidth={2.5} />
-        All modes
-      </button>
+      <BackButton onClick={() => setMode('menu')} label="All modes" />
 
       <h1 className="text-[34px] font-extrabold leading-[1.05] tracking-[-0.04em] text-[#10131A]">
         Play offline

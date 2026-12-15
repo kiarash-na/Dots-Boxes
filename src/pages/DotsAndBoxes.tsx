@@ -9,8 +9,12 @@ import type { Difficulty } from '../game/bot';
 import { BLUE, RED, applyMove, makeInitials, newGame } from '../game/engine';
 import type { Edge, GameState, Player } from '../game/engine';
 
-export default function Home() {
+export default function DotsAndBoxes() {
   const navigate = useNavigate();
+
+  useEffect(() => {
+    document.title = 'Dots & Boxes · Pen & Paper Games';
+  }, []);
   const [players, setPlayers] = useState<[Player, Player] | null>(null);
   const [state, setState] = useState<GameState>(newGame);
   const [bot, setBot] = useState<{ side: 1; difficulty: Difficulty } | null>(null);

@@ -305,7 +305,7 @@ export default function Online() {
       if (gameRef.current) client.leaveMatch();
       else client.dequeue();
     }
-    navigate('/');
+    navigate('/dots-and-boxes');
   }, [navigate]);
 
   const acceptOffer = useCallback(() => {

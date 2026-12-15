@@ -1,17 +1,22 @@
-# Dots & Boxes
+# Pen & Paper Games
 
-A two-player **Dots and Boxes** game for the browser — offline, vs a bot, and
-**online** with live matchmaking. Take turns drawing lines between adjacent
-dots on a 10×10 grid — close a square to claim it with your initials. Most
-boxes wins.
+Classic pen-and-paper and mini board games, all in one place. The home page
+is a game picker; each game then offers the same three ways to play — **offline**
+(with someone next to you), **online** (with a random player) and **against a
+bot** — followed by that game's own settings.
+
+**Dots & Boxes** — take turns drawing lines between adjacent dots on a 10×10
+grid; close a square to claim it with your initials. Most boxes wins.
 
 - 10 × 10 dots · 81 boxes
 - Classic rule: closing a box grants an extra turn
 - Local two-player: enter two names, share one screen
 - Bot opponent with three difficulties
-- **Tic-tac-toe** (from *More games* on the home page): local two-player or
-  vs a bot (easy / medium / unbeatable hard), played as a scored series where
-  the first move alternates every round
+- **Tic-tac-toe**: local two-player or vs a bot (easy / medium / unbeatable
+  hard), played as a scored series where the first move alternates every round
+- **Snakes & Ladders**: 2–4 players on one screen, or you against 1–3 bots;
+  one or two dice, optional exact finish (overshoot bounces you back off 100)
+  and an extra roll for a 6 / doubles
 - Online: no accounts — pick a single letter (plus a random 4-digit tag), a
   live lobby, first-come-first-served queue or direct challenges, 30-second
   turns, reconnect within 90 seconds to resume, and a bot game to keep you
@@ -122,16 +127,19 @@ src/
 ├── game/engine.ts        Pure game logic: state, moves, scoring (no React)
 ├── game/bot.ts           Bot strategies (easy / medium / hard)
 ├── games/tictactoe/      Tic-tac-toe: engine, minimax bot, SVG board
+├── games/snakes/         Snakes & Ladders: engine, board, dice, setup screen
 ├── shared/               Protocol + state (de)serialization, used by client AND server
 ├── net/client.ts         Typed WebSocket client (auto-reconnect)
 ├── hooks/useBotGame.ts   Casual bot game while waiting in the queue
-├── pages/Home.tsx        Offline / bot game screen
+├── pages/GameSelect.tsx  Home page: pick a game
+├── pages/DotsAndBoxes.tsx  Dots & Boxes offline / bot game screen
 ├── pages/Online.tsx      Online lobby, queue, matchmaking, live matches
 ├── pages/TicTacToe.tsx   Tic-tac-toe start screen and series
+├── pages/SnakesAndLadders.tsx  Snakes & Ladders local game (people and bots)
 ├── components/
 │   ├── online/           Lobby panel, match-offer dialog
-│   ├── StartScreen.tsx   Mode picker + player-name entry
-│   ├── MoreGames.tsx     Links to the other mini games on the home page
+│   ├── GameModes.tsx     Shared mode menu (offline / online / bot) + back links
+│   ├── StartScreen.tsx   Dots & Boxes mode picker + player-name entry
 │   ├── Board.tsx         Interactive SVG board
 │   ├── Scoreboard.tsx    Live scores and turn indicator
 │   ├── GameOver.tsx      Winner panel with rematch
