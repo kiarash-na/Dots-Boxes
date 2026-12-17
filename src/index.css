@@ -166,3 +166,13 @@
     transform: rotate(9deg);
   }
 }
+
+/* Mensch ärgere dich nicht: marching ring around a piece that can move */
+.piece-ring {
+  animation: piece-ring 0.9s linear infinite;
+}
+@keyframes piece-ring {
+  to {
+    stroke-dashoffset: -18;
+  }
+}

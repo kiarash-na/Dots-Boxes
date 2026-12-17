@@ -12,6 +12,7 @@ bot** — followed by that game's own settings.
 | Dots & Boxes | 2 players | easy / medium / hard | ✓ | `/dots-and-boxes`, `/online` |
 | Tic-tac-toe | 2 players | easy / medium / hard (unbeatable) | coming soon | `/tic-tac-toe` |
 | Snakes & Ladders | 2–4 players | you vs 1–3 bots | ✓ (1 vs 1) | `/snakes-and-ladders`, `/snakes-and-ladders/online` |
+| Mensch ärgere dich nicht | 2–4 players | you vs 1–3 bots | coming soon | `/mensch-aergere-dich-nicht` |
 
 **Dots & Boxes** — take turns drawing lines between adjacent dots on a 10×10
 grid (81 boxes); close a square to claim it with your initials and go again.
@@ -26,6 +27,17 @@ default), *exact roll to finish* (overshooting 100 bounces you back by the
 extra) and *extra roll* on a 6 (one die) or doubles (two dice). Online games
 use two dice with both options on. The board has 8 snakes and 8 ladders, none
 crossing another.
+
+**Mensch ärgere dich nicht** — the classic cross-shaped race game: get all
+four pieces around the 40-square track and into your goal. Every player picks
+their own color from nine (yellow, blue, red, green, pink, purple, violet,
+black, brown). Played with two dice by default, where each die is its own
+move — one piece twice or two pieces once; a 6 on either die brings a piece
+out, and doubles roll again. With one die it's the classic rules (a 6 brings
+a piece out and rolls again). Land on someone to send them home; you must
+clear your start square while pieces are waiting; exact rolls into the goal,
+no jumping your own pieces there; with nothing on the board you get three
+tries for a 6. Two players sit opposite each other.
 
 **Online play** — no accounts: pick a single letter (plus a random 4-digit
 tag), then a live lobby per game, a first-come-first-served queue or direct
@@ -151,6 +163,8 @@ src/
 ├── games/tictactoe/      Tic-tac-toe: engine, minimax bot, SVG board
 ├── games/snakes/         Snakes & Ladders: engine (also run by the server), SVG
 │                         board, dice, setup screen, local-game + animation hooks
+├── games/mensch/         Mensch ärgere dich nicht: engine, bot, board geometry,
+│                         SVG board, setup screen (colors), local-game + animation hooks
 ├── shared/               Protocol, rooms + state (de)serialization, used by client AND server
 ├── net/client.ts         Typed WebSocket client (auto-reconnect)
 ├── hooks/useBotGame.ts   Casual bot game while waiting in the queue
@@ -160,6 +174,7 @@ src/
 ├── pages/TicTacToe.tsx   Tic-tac-toe start screen and series
 ├── pages/SnakesAndLadders.tsx  Snakes & Ladders local game (people and bots)
 ├── pages/SnakesOnline.tsx      Snakes & Ladders online lobby and matches
+├── pages/MenschAergereDichNicht.tsx  Mensch ärgere dich nicht local game (people and bots)
 ├── components/
 │   ├── online/           Lobby panel, match-offer dialog, turn timer (shared by all games)
 │   ├── GameModes.tsx     Shared mode menu (offline / online / bot) + back links

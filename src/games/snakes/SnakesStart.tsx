@@ -22,7 +22,7 @@ export function Tokens({ count = 4 }: { count?: number }) {
   );
 }
 
-function Segmented({
+export function Segmented({
   options,
   value,
   onChange,

@@ -74,6 +74,28 @@ const GAMES = [
       </svg>
     ),
   },
+  {
+    to: '/mensch-aergere-dich-nicht',
+    title: 'Mensch ärgere dich nicht',
+    description: 'Race four pieces home, knock the others out',
+    meta: '2–4 players · bots · 9 colors',
+    icon: (
+      <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden>
+        <path
+          d="M9.5 2.5 H16.5 V9.5 H23.5 V16.5 H16.5 V23.5 H9.5 V16.5 H2.5 V9.5 H9.5 Z"
+          fill="none"
+          stroke="#3A4050"
+          strokeWidth="1.6"
+          strokeLinejoin="round"
+        />
+        <circle cx="4.6" cy="4.6" r="2.6" fill="#F2B300" />
+        <circle cx="21.4" cy="4.6" r="2.6" fill={BLUE.color} />
+        <circle cx="21.4" cy="21.4" r="2.6" fill={RED.color} />
+        <circle cx="4.6" cy="21.4" r="2.6" fill="#13A86B" />
+        <circle cx="13" cy="13" r="2.4" fill="#10131A" />
+      </svg>
+    ),
+  },
 ] as const;
 
 export default function GameSelect() {
