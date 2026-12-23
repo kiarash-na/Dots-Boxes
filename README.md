@@ -51,25 +51,25 @@ keep you busy while you wait.
 - [Vite](https://vite.dev) build tooling
 - [Tailwind CSS](https://tailwindcss.com) + [shadcn/ui](https://ui.shadcn.com) component library
 - [react-router](https://reactrouter.com) for routing
-- Online mode: [partyserver](https://github.com/cloudflare/partykit) (open
-  source, MIT) on Cloudflare Workers + Durable Objects, with
-  [partysocket](https://github.com/cloudflare/partykit) in the browser
+- One [Cloudflare Worker](https://developers.cloudflare.com/workers/) serves the
+  page and runs online play (a [Durable Object](https://developers.cloudflare.com/durable-objects/)
+  per lobby), with [partysocket](https://github.com/cloudflare/partykit) in the
+  browser
+- [`cf`](https://developers.cloudflare.com/cf/) and the
+  [Cloudflare Vite plugin](https://developers.cloudflare.com/workers/vite-plugin/)
+  to develop, build and deploy
 
 ## Getting started
 
-```bash
-npm install
-npm run dev      # frontend on http://localhost:3000
-```
-
-For online mode, also run the realtime server locally (no Cloudflare account
-or config needed — everything is defaulted for local dev):
+You need Node 22.19 or newer (`.nvmrc` has the version used for deploys).
 
 ```bash
-cd server
 npm install
-npm run dev      # WebSocket server on http://localhost:8787
+npm run dev      # page and online play on http://localhost:3000
 ```
+
+No Cloudflare account or configuration is needed for this: the online lobby
+runs on your machine too.
 
 Open http://localhost:3000 in two browser windows (one can be incognito),
 pick the same game and then **Play online** in both, and accept the match
@@ -77,27 +77,21 @@ offer when it pops up.
 
 ## Scripts
 
-| Command           | What it does                          |
-| ----------------- | ------------------------------------- |
-| `npm run dev`     | Start the dev server with HMR         |
-| `npm run build`   | Type-check and build to `dist/`       |
-| `npm run preview` | Serve the production build locally    |
-| `npm run lint`    | Run ESLint                            |
-
-Server (`cd server` first):
-
 | Command                  | What it does                                    |
 | ------------------------ | ----------------------------------------------- |
-| `npm run dev`            | Local dev server (wrangler) on port 8787        |
-| `npm run typecheck`      | Type-check the server                           |
-| `node test/smoke.mjs`    | E2E test: full match, challenges, reconnects, turn timeout, abuse cases (`SMOKE_SLOW=1` also waits out the 90s grace period) |
-| `node test/snakes.mjs`   | E2E test for Snakes & Ladders online: server-rolled dice, full game, rematch, reconnect (`SMOKE_SLOW=1` adds the 20s auto-roll) |
-| `npm run deploy`         | Deploy to Cloudflare (needs `npx wrangler login`) |
+| `npm run dev`            | Dev server for page and lobby, with HMR         |
+| `npm run build`          | Type-check both and build to `.cloudflare/output/` |
+| `npm run preview`        | Serve that build locally                        |
+| `npm run typecheck`      | Type-check page and Worker                      |
+| `npm run lint`           | Run ESLint                                      |
+| `npm test`               | All end-to-end tests of online play (see [Testing](#testing)) |
+| `npm run deploy`         | Deploy the last build (normally done by Cloudflare, see [Deployment](#deployment)) |
+| `npm run deploy:preview` | Build and deploy as a separate preview          |
 
 ## How online mode works
 
 Each game has its own lobby, a separate Durable Object (room `global` for
-Dots & Boxes, `snakes` for Snakes & Ladders); the worker refuses any other
+Dots & Boxes, `snakes` for Snakes & Ladders); the Worker refuses any other
 room name. Everything below applies to both. In Snakes & Ladders the client
 only asks to roll — the server rolls the dice, so no one can choose a roll.
 
@@ -124,15 +118,28 @@ relayed verbatim to anyone.
   side and identity. If both players drop at once, each gets their own 90
   seconds. After 90 seconds the remaining player chooses to close, find
   another player, or continue the same game against the robot.
-- **Server restarts:** a deploy or runtime restart wipes the Durable Object's
-  memory, so live matches (board, seats, identities, rematch votes, absolute
-  deadlines) are written to Durable Object storage on every change and
-  restored on start-up. Every socket is gone after a restart, so restored
-  seats are held for 90 seconds like any dropped player's; a match whose hold
-  already ran out while the server was down is discarded.
+- **Sleeping:** when nothing happens for about ten seconds the lobby leaves
+  memory and costs nothing, while all players stay connected
+  ([WebSocket hibernation](https://developers.cloudflare.com/durable-objects/best-practices/websockets/)).
+  So nothing lives in memory alone: what belongs to one connection is attached
+  to its socket; matches, open offers and the queue are in Durable Object
+  storage; and every deadline is a stored timestamp, with one alarm that wakes
+  the lobby for the earliest. Never use `setTimeout` or `setInterval` in the
+  lobby: it would stay awake, and billed.
+- **Restarts:** after a crash every socket is gone too. The seats of players
+  without a socket are then held for 90 seconds like any dropped player's; a
+  match whose hold already ran out in the meantime ends.
+- **Deploys:** a lobby in use keeps its old code until it sleeps, for at most
+  five minutes ([code updates](https://developers.cloudflare.com/durable-objects/deployments/durable-objects-code-updates/)).
+  So a new page can briefly talk to an old lobby, and a new lobby finds what
+  the old one stored. Keep messages and stored records compatible, or raise
+  `v` in `StoredMatch` to drop older matches.
 - **Heartbeat:** the client pings every 20s and reconnects on its own when it
   hears nothing for ~45s, so a socket that died silently (laptop sleep,
-  network switch) doesn't sit "open" while the seat hold runs out.
+  network switch) doesn't sit "open" while the seat hold runs out. The
+  runtime answers these pings without waking the lobby.
+- **Reconnecting:** the pauses between attempts grow from about a second to a
+  minute, and end at once when the network or the player comes back.
 - **Seat lost anyway:** if the server can't give a player their seat back,
   the last board stays on screen and they get the same choice — close, find
   another player, or finish that game against the robot.
@@ -144,15 +151,30 @@ Anti-abuse measures:
 - Only the known lobby rooms are routed; any other room name gets a 404
 - zod schema validation of every incoming message; 8 malformed messages → kick
 - Rate limit: 100 messages / 10s per connection
-- Origin allowlist on the WebSocket handshake (`ALLOWED_ORIGINS`)
+- 60 connection attempts a minute and 20 open connections per visitor (IP
+  address, or /64 network for IPv6), 200 connections per lobby. When a lobby is
+  full, connections that have been silent for 5 minutes make room first; a
+  player coming back to a held seat always gets in
+- Only the page itself (same address) and localhost may open a WebSocket
 - No logins, no chat, no free-text anywhere — a single A–Z letter is the only input
 - Challenge rate limits (3/min per sender, 30s per-target cooldown)
 
-Testing the server (from `server/`): with `npm run dev` running,
-`node test/smoke.mjs` covers matches, challenges, reconnects, the heartbeat and
-abuse cases, and `node test/snakes.mjs` covers Snakes & Ladders online. `node test/restart.mjs` needs no running server: it starts its
-own `wrangler dev` (port 8791, throwaway storage), kills and restarts it
-mid-match, and checks both players get their game back.
+### Testing
+
+`npm test` runs all scripts at the same time, each against a dev server of its
+own, in a bit over a minute. `SMOKE_SLOW=1 npm test` adds the long waits.
+
+| Script              | What it covers                                              |
+| ------------------- | ----------------------------------------------------------- |
+| `test/smoke.mjs`    | Full match, challenges, reconnects, turn timeout, heartbeat, abuse cases |
+| `test/snakes.mjs`   | Snakes & Ladders online: server-rolled dice, full game, rematch, reconnect |
+| `test/restart.mjs`  | Kills the server mid-match: both players get their game back |
+| `test/sleep.mjs`    | The lobby sleeps while everyone is idle, and no deadline is missed |
+| `test/limits.mjs`   | Wrong addresses, foreign origins, connection limits         |
+
+The first two also run against a deployed version:
+`BASE_URL=https://… node test/smoke.mjs`. Only do that where nobody plays: the
+fake players join the real queue.
 
 ## Project structure
 
@@ -167,6 +189,7 @@ src/
 │                         SVG board, setup screen (colors), local-game + animation hooks
 ├── shared/               Protocol, rooms + state (de)serialization, used by client AND server
 ├── net/client.ts         Typed WebSocket client (auto-reconnect)
+├── fonts.css             Inter, served by our own Worker
 ├── hooks/useBotGame.ts   Casual bot game while waiting in the queue
 ├── pages/GameSelect.tsx  Home page: pick a game
 ├── pages/DotsAndBoxes.tsx  Dots & Boxes offline / bot game screen
@@ -182,17 +205,20 @@ src/
 │   ├── Board.tsx         Interactive SVG board
 │   ├── Scoreboard.tsx    Live scores and turn indicator
 │   ├── GameOver.tsx      Winner panel with rematch
-│   └── ui/               shadcn/ui component library
+│   └── ui/               shadcn/ui components in use
 ├── App.tsx               Routes
 └── main.tsx              Entry point
 
-server/
-├── src/index.ts          Worker entry: origin allowlist, routing
-├── src/lobby.ts          The Lobby Durable Object (presence, queue, matches)
-├── src/names.ts          Letter validation + random 4-digit tags
-├── wrangler.jsonc        Cloudflare config
-├── test/smoke.mjs        E2E smoke test
-└── test/snakes.mjs       E2E test for Snakes & Ladders online
+worker/
+├── index.ts              Worker entry: health check, origin check, limits, routing
+├── lobby.ts              The Lobby Durable Object (presence, queue, matches)
+├── schema.ts             Validation of client messages
+├── names.ts              Letter validation + random 4-digit tags
+└── visitor.ts            Who is connecting, for the limits
+
+test/                     End-to-end tests of online play
+public/_headers           Caching and security headers
+cloudflare.config.ts      The Worker: name, address, bindings
 ```
 
 ## Adding a game
@@ -204,54 +230,40 @@ server/
    `src/components/GameModes.tsx` (pass `unavailable={['online']}` until it
    has online play) and a `BackButton` to `/`.
 4. Online: add a room to `ROOMS` in `src/shared/protocol.ts`, its messages to
-   the protocol and `server/src/schema.ts`, and branch on the game in
-   `server/src/lobby.ts` the way Snakes & Ladders does (`isSnl`).
+   the protocol and `worker/schema.ts`, and branch on the game in
+   `worker/lobby.ts` the way Snakes & Ladders does (`isSnl`).
 
 ## Deployment
 
-Both halves deploy themselves on every push to `main`:
+Everything runs on one Cloudflare Worker, `dots-boxes-app`: the page, the font
+and online play. There are no environment variables and no secrets.
 
-- **Frontend:** the Vercel project builds and publishes the site (the
-  *Vercel* status on each commit).
-- **Realtime server:** the `dots-boxes` Worker is connected to this repository
-  through Cloudflare Workers Builds and deploys a new production version (the
-  *Workers Builds: dots-boxes* check on each commit).
+**Beta.** Cloudflare Workers Builds is connected to this repository and deploys
+every push to the branch `claude/cloudflare-beta` (the *Workers Builds:
+dots-boxes-app* check on each commit) to
+<https://dots-boxes-app.kiarash-na74.workers.dev>. It runs `npm run build` and
+then `npm run deploy`.
 
-The two deploy independently, so they can briefly be out of step. The client
-keeps working with an older server: the Snakes & Ladders online page notices
-a server without Snakes & Ladders support and shows a notice instead of a
-match.
+**Live version.** Until the beta is confirmed, the live site keeps running from
+`main` as before: the page on Vercel, the game server as the separate Worker
+`dots-boxes`. Merging this branch into `main` ends that setup, because it
+removes the `server/` folder and switches Vercel's deployments off
+(`vercel.json`). So first let `dots-boxes-app` build from `main` and give it the
+final address, then switch off the old Worker and the Vercel project. After
+that `vercel.json` can go.
 
-To set this up from scratch, or to deploy by hand:
+To give the Worker its own domain, add it in `cloudflare.config.ts`
+(`domains: ['games.example.com']`). Nothing else needs to change: the page
+always connects to the address it was loaded from. `public/_headers` keeps
+search engines away from the `workers.dev` address only.
 
-### Realtime server (Cloudflare)
+To deploy by hand:
 
-1. Create a free [Cloudflare](https://cloudflare.com) account, then
-   `cd server && npx wrangler login`.
-2. In `server/wrangler.jsonc`, set `ALLOWED_ORIGINS` to your frontend's
-   origin (comma-separated if several).
-3. `npm run deploy` (or connect this repository to the Worker in the
-   Cloudflare dashboard with Workers Builds) — note the printed URL
-   (`https://dots-boxes-server.<your-subdomain>.workers.dev`).
+```bash
+npx cf auth login
+npm run build && npm run deploy
+```
 
-The free Workers plan (which includes Durable Objects) is more than enough —
-no paid plan needed.
-
-### Frontend (Vercel)
-
-1. Go to [vercel.com/new](https://vercel.com/new) and import this GitHub repo.
-2. Add an environment variable: **`VITE_WS_HOST`** =
-   `dots-boxes-server.<your-subdomain>.workers.dev` (host only — no `https://`,
-   no trailing slash; the client picks `wss://` automatically).
-3. Deploy. (`npm run build`, output `dist` — auto-detected.)
-
-`vercel.json` includes an SPA rewrite so client-side routes resolve to
-`index.html` on refresh or deep link.
-
-| Variable          | Where                    | Value                                        |
-| ----------------- | ------------------------ | -------------------------------------------- |
-| `VITE_WS_HOST`    | Vercel project env vars  | Your workers.dev host (no protocol)          |
-| `ALLOWED_ORIGINS` | `server/wrangler.jsonc`  | Your Vercel origin, e.g. `https://….vercel.app` |
-
-Locally neither is needed: the client defaults to `localhost:8787` and the
-server allows all localhost origins.
+To run your own copy, change `name` and `accountId` in `cloudflare.config.ts`
+and the `workers.dev` address in `public/_headers`. The free Workers plan is
+enough.
