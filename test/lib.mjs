@@ -40,10 +40,11 @@ export class TestClient {
   /**
    * `token`: the tab's reconnect secret. `initial`: the chosen letter, null to
    * send none. `pk`: a client-chosen connection id, like partysocket's `_pk`.
+   * `pings: false`: a player who vanished without closing the connection.
    */
   constructor(
     tag,
-    { base = BASE_URL, room = 'global', origin = base, token = null, initial = 'T', pk = null } = {}
+    { base = BASE_URL, room = 'global', origin = base, token = null, initial = 'T', pk = null, pings = true } = {}
   ) {
     this.tag = tag;
     this.backlog = [];
@@ -60,6 +61,9 @@ export class TestClient {
       this.ws.addEventListener('error', rej, { once: true });
     });
     this.opened.catch(() => {}); // only a failure for whoever waits for it
+    // Like the page does. Their pongs are dropped below unless someone waits for one.
+    const heartbeat = pings && setInterval(() => this.ws.readyState === 1 && this.send({ t: 'ping' }), 20000);
+    this.ws.addEventListener('close', () => clearInterval(heartbeat), { once: true });
     this.closed = new Promise((res) => this.ws.addEventListener('close', res, { once: true }));
     this.ws.addEventListener('message', (ev) => {
       let msg;
@@ -73,7 +77,7 @@ export class TestClient {
         const [w] = this.waiters.splice(i, 1);
         clearTimeout(w.timer);
         w.resolve(msg);
-      } else {
+      } else if (msg.t !== 'pong') {
         this.backlog.push(msg);
       }
     });

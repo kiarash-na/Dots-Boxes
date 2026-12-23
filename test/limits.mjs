@@ -47,6 +47,10 @@ async function main() {
   }
   assert((await status('/parties/other/global')) === 404, 'unknown party is a 404');
   assert((await status('/parties/lobby/global')) === 426, 'a plain request to a lobby is a 426');
+  for (const path of ['/assets/missing.js', '/favicon.ico', '/apple-touch-icon.png', '/.well-known/x', '/sitemap.xml']) {
+    assert((await status(path)) === 404, `${path} is a 404, not the page`);
+  }
+  assert((await (await fetch(`${base}/robots.txt`)).text()).startsWith('User-agent'), 'robots.txt is a real file');
   assert((await handshake('/parties/lobby/global', 'https://evil.example.com')) === 403, 'foreign origin refused');
   assert((await handshake('/parties/lobby/global', 'null')) === 403, 'opaque origin refused');
 

@@ -75,7 +75,10 @@ const MAX_STRIKES = 8; // malformed messages before the connection is dropped
 const TOKEN_RE = /^[A-Za-z0-9-]{16,64}$/;
 const MAX_CLIENTS = 200; // connections per lobby
 const MAX_CLIENTS_PER_VISITOR = 20; // … and per network address (a school or office shares one)
-const SILENT_MS = 5 * 60_000; // no sign of life for this long: makes room when the lobby is full
+// No sign of life for this long: gone, though the connection still looks open
+// (dead battery, tunnel). Pings come every 20 s, or once a minute from a
+// background tab, whose timers browsers slow down.
+const SILENT_MS = 90_000;
 
 // Storage keys
 const MATCH_KEY = 'match:'; // prefix: one record per live match
@@ -477,6 +480,7 @@ export class Lobby extends DurableObject<Env> {
         token !== null &&
         (this.findAwaySeat(token) !== null ||
           [...this.clients.values()].some((c) => c.token === token));
+      this.dropSilent(); // makes room, and the newcomer sees who is really here
       refused = known ? null : this.refuse(visitor);
       if (refused) return;
       // Always our own id: partysocket reuses its `_pk` on every reconnect, and
@@ -494,19 +498,24 @@ export class Lobby extends DurableObject<Env> {
     const tooMany = () =>
       this.ctx.getWebSockets(visitor).filter((ws) => ws.deserializeAttachment() !== null).length >=
       MAX_CLIENTS_PER_VISITOR;
-    if (full() || tooMany()) this.dropSilent();
     if (tooMany()) return new Response('Too many connections', { status: 429 });
     if (full()) return new Response('Lobby full', { status: 503 });
     return null;
   }
 
-  /** Close connections that have shown no sign of life for a long time. */
+  /**
+   * Close connections that have shown no sign of life for a while. Pings do not
+   * wake the lobby, so this is checked when it matters: before players are
+   * paired up or challenged, and when someone joins. Whoever is alive after all
+   * reconnects by themselves. Not during a game: the turn clock covers that.
+   */
   private dropSilent() {
     const limit = Date.now() - SILENT_MS;
     for (const [id, ws] of [...this.sockets]) {
-      const c = this.clients.get(id);
+      const c = this.clients.get(id); // may be gone: a kick can lead back here
+      if (!c || (c.matchId && this.matches.get(c.matchId)?.state.over === false)) continue;
       const lastPing = this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0;
-      if (c && Math.max(c.connectedAt, c.windowStart, lastPing) < limit) {
+      if (Math.max(c.connectedAt, c.windowStart, lastPing) < limit) {
         this.kick(c, 4408, 'No sign of life');
       }
     }
@@ -672,6 +681,7 @@ export class Lobby extends DurableObject<Env> {
 
   /** Pair up eligible players, front of the queue first. */
   private matchmake() {
+    this.dropSilent();
     const now = Date.now();
     const eligible = this.queue.filter((id) => {
       const c = this.clients.get(id);
@@ -706,6 +716,7 @@ export class Lobby extends DurableObject<Env> {
 
   /** Direct match request to the lobby player with `tag`. */
   private challenge(c: ClientInfo, tag: string) {
+    this.dropSilent();
     const now = Date.now();
     const target = [...this.clients.values()].find((x) => x.me.tag === tag);
     if (!target || target.id === c.id) {

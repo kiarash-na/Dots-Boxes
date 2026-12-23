@@ -414,12 +414,38 @@ async function silentKickTest() {
   s.destroy();
 }
 
+/**
+ * A player whose device died: no pings, but the connection still looks open.
+ * Nobody else may be in the lobby. Takes 1½ minutes.
+ */
+async function ghostTest() {
+  console.log('— a player who vanished without a goodbye gets no offers —');
+  const ghost = new TestClient('GHOST', { pings: false, initial: 'G' });
+  const target = new TestClient('GHOST2', { pings: false, initial: 'H' });
+  const idle = new TestClient('IDLE', { initial: 'I' }); // only pings, like a waiting player
+  const [, wt] = await Promise.all([ghost, target, idle].map((c) => c.waitFor('welcome')));
+  idle.send({ t: 'enqueue' });
+  await sleep(91500);
+  idle.send({ t: 'challenge', tag: wt.me.tag });
+  const failed = await idle.waitFor('challenge_failed');
+  assert(failed.reason === 'unavailable', `cannot be challenged (${failed.reason})`);
+  const live = new TestClient('LIVE', { initial: 'L' });
+  await live.waitFor('welcome');
+  const { players } = await live.waitFor('lobby');
+  assert(players.map((p) => p.initial).sort().join('') === 'IL', 'gone from the list, the pinging player is not');
+  live.send({ t: 'enqueue' });
+  const offer = await live.waitFor('offer');
+  assert(offer.opponent.initial === 'I', 'the offer goes to the player who is there');
+  for (const c of [ghost, target, idle, live]) c.close();
+}
+
 const PARTS = {
   match: matchTests,
   challenge: challengeTests,
   reconnect: reconnectTests,
   heartbeat: heartbeatTests,
   silent: silentKickTest,
+  ghost: ghostTest,
 };
 
 await run(async () => {

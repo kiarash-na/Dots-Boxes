@@ -138,6 +138,11 @@ relayed verbatim to anyone.
   hears nothing for ~45s, so a socket that died silently (laptop sleep,
   network switch) doesn't sit "open" while the seat hold runs out. The
   runtime answers these pings without waking the lobby.
+- **Vanished players:** someone whose device dies may look connected for a
+  while. Whoever has not pinged for 90 seconds (background tabs ping about once
+  a minute) is dropped before players are paired up or challenged, and when
+  someone joins. In a match the turn clock plays for them until the connection
+  is noticed to be dead.
 - **Reconnecting:** the pauses between attempts grow from about a second to a
   minute, and end at once when the network or the player comes back.
 - **Seat lost anyway:** if the server can't give a player their seat back,
@@ -152,9 +157,8 @@ Anti-abuse measures:
 - zod schema validation of every incoming message; 8 malformed messages → kick
 - Rate limit: 100 messages / 10s per connection
 - 60 connection attempts a minute and 20 open connections per visitor (IP
-  address, or /64 network for IPv6), 200 connections per lobby. When a lobby is
-  full, connections that have been silent for 5 minutes make room first; a
-  player coming back to a held seat always gets in
+  address, or /64 network for IPv6), 200 connections per lobby. A player
+  coming back to a held seat always gets in
 - Only the page itself (same address) and localhost may open a WebSocket
 - No logins, no chat, no free-text anywhere — a single A–Z letter is the only input
 - Challenge rate limits (3/min per sender, 30s per-target cooldown)
@@ -162,7 +166,7 @@ Anti-abuse measures:
 ### Testing
 
 `npm test` runs all scripts at the same time, each against a dev server of its
-own, in a bit over a minute. `SMOKE_SLOW=1 npm test` adds the long waits.
+own, in about two minutes. `SMOKE_SLOW=1 npm test` adds the long waits.
 
 | Script              | What it covers                                              |
 | ------------------- | ----------------------------------------------------------- |
@@ -257,6 +261,12 @@ To give the Worker its own domain, add it in `cloudflare.config.ts`
 always connects to the address it was loaded from. `public/_headers` keeps
 search engines away from the `workers.dev` address only.
 
+An unknown address gets the page with status 200, not a 404: the games' own
+addresses (`/online`, `/tic-tac-toe`, …) exist only in the page's router, which
+sends unknown ones to the game picker. Real 404s: unknown lobbies and missing
+files (`/assets/*`, `/favicon.ico` and the like, see `cloudflare.config.ts`). `robots.txt` allows everything on purpose: a crawler
+must be able to read a page to see its `noindex`.
+
 To deploy by hand:
 
 ```bash
@@ -264,6 +274,6 @@ npx cf auth login
 npm run build && npm run deploy
 ```
 
-To run your own copy, change `name` and `accountId` in `cloudflare.config.ts`
-and the `workers.dev` address in `public/_headers`. The free Workers plan is
+To run your own copy, change `name` and `accountId` in
+`cloudflare.config.ts`. The free Workers plan is
 enough.

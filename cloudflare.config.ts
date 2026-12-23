@@ -1,6 +1,16 @@
 import { bindings, defineConfig, exports } from 'cf/config';
 import * as entrypoint from './worker/index.ts' with { type: 'cf-worker' };
 
+/** Files that browsers and bots ask for unprompted: a 404 unless they exist, not the page. */
+const ASKED_BY_BROWSERS = [
+  '/favicon.ico',
+  '/apple-touch-icon*',
+  '/manifest.json',
+  '/site.webmanifest',
+  '/sitemap.xml',
+  '/.well-known/*',
+];
+
 export default defineConfig({
   accountId: '5b65685dcd28ce5fb3c29c6993a69cdf',
   worker: {
@@ -11,7 +21,7 @@ export default defineConfig({
     previewUrls: false,
     assets: {
       notFoundHandling: 'single-page-application',
-      runWorkerFirst: ['/parties/*', '/health', '/assets/*'],
+      runWorkerFirst: ['/parties/*', '/health', '/assets/*', ...ASKED_BY_BROWSERS],
     },
     env: {
       ASSETS: bindings.assets(),
