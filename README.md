@@ -244,19 +244,13 @@ cloudflare.config.ts      The Worker: name, address, bindings
 Everything runs on one Cloudflare Worker, `dots-boxes-app`: the page, the font
 and online play. There are no environment variables and no secrets.
 
-**Beta.** Cloudflare Workers Builds is connected to this repository and deploys
-every push to the branch `claude/cloudflare-beta` (the *Workers Builds:
-dots-boxes-app* check on each commit) to
+Cloudflare Workers Builds is connected to this repository and deploys every push
+to `main` (the *Workers Builds: dots-boxes-app* check on each commit) to
 <https://dots-boxes-app.kiarash-na74.workers.dev>. It runs `npm run build` and
-then `npm run deploy`.
+then `npm run deploy`. Other branches are built as previews.
 
-**Live version.** Until the beta is confirmed, the live site keeps running from
-`main` as before: the page on Vercel, the game server as the separate Worker
-`dots-boxes`. Merging this branch into `main` ends that setup, because it
-removes the `server/` folder and switches Vercel's deployments off
-(`vercel.json`). So first let `dots-boxes-app` build from `main` and give it the
-final address, then switch off the old Worker and the Vercel project. After
-that `vercel.json` can go.
+The former address on Vercel only forwards here. `vercel.json` keeps Vercel from
+deploying this repository; it can go once the Vercel project is deleted.
 
 To give the Worker its own domain, add it in `cloudflare.config.ts`
 (`domains: ['games.example.com']`). Nothing else needs to change: the page
