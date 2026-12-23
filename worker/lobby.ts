@@ -28,11 +28,11 @@
 
 import { Server } from 'partyserver';
 import type { Connection, ConnectionContext } from 'partyserver';
-import { chooseMove } from '../../src/game/bot';
-import { applyMove, newGame } from '../../src/game/engine';
-import type { Edge, GameState, PlayerId } from '../../src/game/engine';
-import { applyRoll, newGame as newSnlGame, rollDice } from '../../src/games/snakes/engine';
-import type { SnlState } from '../../src/games/snakes/engine';
+import { chooseMove } from '../src/game/bot';
+import { applyMove, newGame } from '../src/game/engine';
+import type { Edge, GameState, PlayerId } from '../src/game/engine';
+import { applyRoll, newGame as newSnlGame, rollDice } from '../src/games/snakes/engine';
+import type { SnlState } from '../src/games/snakes/engine';
 import { clientMessageSchema } from './schema';
 import {
   CHALLENGE_COOLDOWN_MS,
@@ -43,16 +43,16 @@ import {
   SNL_ONLINE_RULES,
   SNL_TURN_MS,
   TURN_MS,
-} from '../../src/shared/protocol';
+} from '../src/shared/protocol';
 import type {
   LobbyPlayer,
   NetState,
   OfferKind,
   PublicPlayer,
   ServerMessage,
-} from '../../src/shared/protocol';
-import { parseSnlState } from '../../src/shared/snlState';
-import { deserializeState, serializeState } from '../../src/shared/state';
+} from '../src/shared/protocol';
+import { parseSnlState } from '../src/shared/snlState';
+import { deserializeState, serializeState } from '../src/shared/state';
 import { parseInitial, randomTag } from './names';
 
 const OFFER_TTL_MS = 15_000; // match offer expires if not answered

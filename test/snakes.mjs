@@ -1,12 +1,13 @@
 // End-to-end test for Snakes & Ladders online (the 'snakes' room). Run
-// `npm run dev` in server/ first, then: `node test/snakes.mjs`
+// `npm run dev` first, then: `node test/snakes.mjs`
 // Exercises: separate lobby per game, matchmaking into a snakes match,
 // server-rolled dice, wrong-turn rejection, edge moves refused in this room,
 // a full game to the finish, rematch with sides swapped, reconnect-and-resume,
 // and the turn clock rolling for an idle player.
 
-const BASE = process.env.SMOKE_BASE ?? 'ws://localhost:8787/parties/lobby';
-const ORIGIN = process.env.SMOKE_ORIGIN ?? 'http://localhost:3000';
+// BASE_URL: the app under test, e.g. https://dots-boxes-app.….workers.dev
+const ORIGIN = process.env.BASE_URL ?? 'http://localhost:3000';
+const BASE = `${ORIGIN.replace(/^http/, 'ws')}/parties/lobby`;
 const SLOW = process.env.SMOKE_SLOW === '1';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

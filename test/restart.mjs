@@ -1,13 +1,13 @@
 // Restart test: live matches survive a server restart (deploy, runtime
 // update, eviction) — the Lobby Durable Object loses its memory but not its
-// storage. This script runs its OWN `wrangler dev` (it has to kill it), with
-// a throwaway state directory, so it does not touch your dev server:
+// storage. This script runs its OWN dev server (it has to kill it), with a
+// throwaway state directory, so it does not touch your dev server:
 //
-//   cd server && node test/restart.mjs
+//   node test/restart.mjs
 //
 // Port 8791 by default (RESTART_PORT=… to change). It plays part of two
 // matches — one with both players connected, one where a player had already
-// dropped — kills wrangler mid-match, starts it again on the same storage and
+// dropped — kills the server mid-match, starts it again on the same storage and
 // checks every player gets `welcome.resumed=true`, the same identity, side
 // and board, and that play continues. SMOKE_SLOW=1 also checks that a match
 // whose seats ran out while the server was down is dropped (takes ~2 min).
@@ -21,8 +21,8 @@ import { fileURLToPath } from 'node:url';
 const PORT = Number(process.env.RESTART_PORT ?? 8791);
 const HTTP = `http://localhost:${PORT}`;
 const WS_URL = `ws://localhost:${PORT}/parties/lobby/global`;
-const ORIGIN = 'http://localhost:3000';
-const SERVER_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
+const ORIGIN = HTTP;
+const ROOT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 const STATE_DIR = mkdtempSync(join(tmpdir(), 'dots-restart-'));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -38,18 +38,18 @@ function assert(cond, label) {
 
 // ── the server under test ───────────────────────────────────────────────────
 
-let wrangler = null;
-let wranglerLog = '';
+let server = null;
+let serverLog = '';
 
 async function startServer() {
-  wranglerLog = '';
-  wrangler = spawn(
+  serverLog = '';
+  server = spawn(
     'npx',
-    ['wrangler', 'dev', '--port', String(PORT), '--persist-to', STATE_DIR],
-    { cwd: SERVER_DIR, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }
+    ['vite', '--port', String(PORT), '--strictPort'],
+    { cwd: ROOT_DIR, env: { ...process.env, LOBBY_STATE_DIR: STATE_DIR }, detached: true, stdio: ['ignore', 'pipe', 'pipe'] }
   );
-  wrangler.stdout.on('data', (d) => (wranglerLog += d));
-  wrangler.stderr.on('data', (d) => (wranglerLog += d));
+  server.stdout.on('data', (d) => (serverLog += d));
+  server.stderr.on('data', (d) => (serverLog += d));
   for (let i = 0; i < 240; i++) {
     try {
       if ((await fetch(`${HTTP}/health`)).ok) return;
@@ -58,13 +58,13 @@ async function startServer() {
     }
     await sleep(250);
   }
-  throw new Error(`wrangler did not start:\n${wranglerLog}`);
+  throw new Error(`server did not start:\n${serverLog}`);
 }
 
-/** Kill wrangler (and its workerd) — every socket dies, memory is gone. */
+/** Kill the server (and its workerd) — every socket dies, memory is gone. */
 async function stopServer() {
-  const p = wrangler;
-  wrangler = null;
+  const p = server;
+  server = null;
   if (!p || p.exitCode !== null) return;
   const exited = new Promise((r) => p.once('exit', r));
   try {
@@ -197,7 +197,7 @@ async function comeBack(label, token, was, board) {
 // ── the test ────────────────────────────────────────────────────────────────
 
 async function main() {
-  console.log(`starting wrangler on :${PORT} (state in ${STATE_DIR})`);
+  console.log(`starting the server on :${PORT} (state in ${STATE_DIR})`);
   await startServer();
 
   console.log('— before the restart —');
@@ -280,7 +280,7 @@ try {
 } catch (err) {
   crashed = true;
   console.error('restart test crashed:', err);
-  if (wranglerLog) console.error(wranglerLog.split('\n').slice(-30).join('\n'));
+  if (serverLog) console.error(serverLog.split('\n').slice(-30).join('\n'));
 } finally {
   await stopServer();
   rmSync(STATE_DIR, { recursive: true, force: true });

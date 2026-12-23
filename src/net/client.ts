@@ -37,7 +37,6 @@ import type { ClientMessage, Room, ServerMessage } from '../shared/protocol';
 // 'replaced': this tab's session was taken over by another tab — no reconnects.
 export type ConnectionStatus = 'connecting' | 'open' | 'closed' | 'replaced';
 
-const DEFAULT_HOST = 'localhost:8787';
 const HEARTBEAT_TICK_MS = 5_000;
 /** A ping must have gone unanswered at least this long before we give up. */
 const PONG_WAIT_MS = 10_000;
@@ -51,10 +50,11 @@ export class OnlineClient {
   private lastPing = 0;
   private unansweredSince: number | null = null; // first ping since lastReceived
 
-  constructor(initial: string, room: Room = ROOMS.dots, host?: string) {
+  constructor(initial: string, room: Room = ROOMS.dots) {
     this.socket = new PartySocket({
-      host: host ?? (import.meta.env.VITE_WS_HOST as string | undefined) ?? DEFAULT_HOST,
-      party: 'lobby', // kebab-case of the Durable Object binding name
+      host: window.location.host, // the Worker that serves this page also runs the lobby
+      protocol: window.location.protocol === 'https:' ? 'wss' : 'ws',
+      party: 'lobby', // the Worker answers at /parties/lobby/<room>
       room, // one lobby per game: everyone playing it sees everyone
       query: { token: sessionToken(), initial },
     });

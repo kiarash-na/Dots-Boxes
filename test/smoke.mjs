@@ -1,5 +1,5 @@
-// End-to-end smoke test for the lobby server. Run `npm run dev` (wrangler)
-// in server/ first, then: `node test/smoke.mjs`
+// End-to-end smoke test for the lobby server. Run `npm run dev`
+// first, then: `node test/smoke.mjs`
 // Exercises: welcome/names, lobby broadcast, FIFO queue, match offers,
 // authoritative moves, wrong-turn rejection, full game, rematch + side swap,
 // leaving, offer decline order, malformed-message kicks, origin allowlist,
@@ -14,8 +14,9 @@
 import http from 'node:http';
 import https from 'node:https';
 
-const URL = process.env.SMOKE_URL ?? 'ws://localhost:8787/parties/lobby/global';
-const ORIGIN = process.env.SMOKE_ORIGIN ?? 'http://localhost:3000';
+// BASE_URL: the app under test, e.g. https://dots-boxes-app.….workers.dev
+const ORIGIN = process.env.BASE_URL ?? 'http://localhost:3000';
+const URL = `${ORIGIN.replace(/^http/, 'ws')}/parties/lobby/global`;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

@@ -1,10 +1,9 @@
 // ─── Runtime validation of client messages — the security boundary ─────────
-// Lives in server/src (not src/shared) so `zod` always resolves from the
-// server's own node_modules, no matter which directory the build runs from.
+// Lives in worker/ (not src/shared) so `zod` never ends up in the page's bundle.
 
 import { z } from 'zod';
-import { BOXES, DOTS } from '../../src/game/engine';
-import type { ClientMessage } from '../../src/shared/protocol';
+import { BOXES, DOTS } from '../src/game/engine';
+import type { ClientMessage } from '../src/shared/protocol';
 
 // Edge coordinates bounded by the board: horizontal edges live in a
 // DOTS × BOXES grid, vertical edges in a BOXES × DOTS grid.

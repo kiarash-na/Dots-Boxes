@@ -4,10 +4,9 @@ node_modules/
 # Build output
 dist/
 dist-ssr/
+.cloudflare/
 *.tsbuildinfo
 
-# Wrangler local state (Cloudflare Workers dev)
-.wrangler/
 
 # Env files
 .env

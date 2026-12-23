@@ -1,9 +1,7 @@
 // ─── Online protocol — messages between browser client and lobby server ────
-// Pure types, zero dependencies: this file is imported by the Vite client AND
-// the Cloudflare server, so it must not pull any package (module resolution
-// differs between the two environments). The runtime validation of
-// ClientMessage lives in server/src/schema.ts (zod), where zod resolves from
-// the server's own node_modules.
+// Pure types, zero dependencies: this file is imported by the page AND the
+// Worker. The runtime validation of ClientMessage lives in worker/schema.ts
+// (zod), so that zod never ends up in the page's bundle.
 
 import type { Edge, PlayerId } from '../game/engine';
 import type { Rules as SnlRules, SnlState } from '../games/snakes/engine';
