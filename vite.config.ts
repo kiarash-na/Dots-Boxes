@@ -3,13 +3,15 @@ import { cloudflare } from '@cloudflare/vite-plugin';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
+const testState = process.env.LOBBY_STATE_DIR;
+
 // https://vite.dev/config/
 export default defineConfig({
   plugins: [
     react(),
     cloudflare({
-      // test/restart.mjs runs its own server on throwaway storage.
-      persistState: process.env.LOBBY_STATE_DIR ? { path: process.env.LOBBY_STATE_DIR } : true,
+      // The scripts in test/ run their own servers, each on throwaway storage.
+      ...(testState && { persistState: { path: testState }, inspectorPort: false }),
     }),
   ],
   server: {

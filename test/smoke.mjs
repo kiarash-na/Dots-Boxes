@@ -1,5 +1,5 @@
 // End-to-end smoke test for the lobby server. Run `npm run dev`
-// first, then: `node test/smoke.mjs`
+// first, then: `node test/smoke.mjs` (or `npm test` for everything)
 // Exercises: welcome/names, lobby broadcast, FIFO queue, match offers,
 // authoritative moves, wrong-turn rejection, full game, rematch + side swap,
 // leaving, offer decline order, malformed-message kicks, origin allowlist,
@@ -8,79 +8,13 @@
 // a browser-style reconnect that reuses partysocket's `_pk` id, both players
 // dropping at once, the ping/pong heartbeat, and a kicked client that never
 // finishes the close handshake.
-// Set SMOKE_SLOW=1 to also wait out the 90s reconnect grace period.
+// Set SMOKE_SLOW=1 to also wait out the 90s reconnect grace period, and
+// SMOKE_PARTS=match,reconnect,… to run only some parts (see PARTS below).
 // Surviving a server restart needs a restartable server: see test/restart.mjs.
 
 import http from 'node:http';
 import https from 'node:https';
-
-// BASE_URL: the app under test, e.g. https://dots-boxes-app.….workers.dev
-const ORIGIN = process.env.BASE_URL ?? 'http://localhost:3000';
-const URL = `${ORIGIN.replace(/^http/, 'ws')}/parties/lobby/global`;
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-let failures = 0;
-function assert(cond, label) {
-  if (cond) console.log(`  ✓ ${label}`);
-  else {
-    failures++;
-    console.error(`  ✗ ${label}`);
-  }
-}
-
-class TestClient {
-  // `pk`: a client-chosen connection id, sent like partysocket's `_pk`.
-  constructor(tag, origin = ORIGIN, token = null, initial = 'T', pk = null) {
-    this.tag = tag;
-    this.backlog = [];
-    this.waiters = [];
-    const q = new URLSearchParams();
-    if (pk) q.set('_pk', pk);
-    if (token) q.set('token', token);
-    if (initial !== null) q.set('initial', initial);
-    const url = `${URL}?${q}`;
-    this.ws = new WebSocket(url, { headers: { Origin: origin } });
-    this.opened = new Promise((res, rej) => {
-      this.ws.addEventListener('open', res, { once: true });
-      this.ws.addEventListener('error', rej, { once: true });
-    });
-    this.closed = new Promise((res) => this.ws.addEventListener('close', res, { once: true }));
-    this.ws.addEventListener('message', (ev) => {
-      let msg;
-      try {
-        msg = JSON.parse(ev.data);
-      } catch {
-        return;
-      }
-      const i = this.waiters.findIndex((w) => w.type === msg.t);
-      if (i !== -1) {
-        const [w] = this.waiters.splice(i, 1);
-        clearTimeout(w.timer);
-        w.resolve(msg);
-      } else {
-        this.backlog.push(msg);
-      }
-    });
-  }
-  send(obj) {
-    this.ws.send(typeof obj === 'string' ? obj : JSON.stringify(obj));
-  }
-  waitFor(type, timeoutMs = 8000) {
-    const i = this.backlog.findIndex((m) => m.t === type);
-    if (i !== -1) return Promise.resolve(this.backlog.splice(i, 1)[0]);
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`${this.tag}: timeout waiting for "${type}"`)),
-        timeoutMs
-      );
-      this.waiters.push({ type, resolve, timer });
-    });
-  }
-  close() {
-    this.ws.close();
-  }
-}
+import { assert, BASE_URL, run, sleep, TestClient, tokenMatch } from './lib.mjs';
 
 // Track a board locally: which edges are taken and whose turn it is.
 function makeBoard() {
@@ -101,16 +35,16 @@ function firstFree(board) {
   return null;
 }
 
-async function main() {
+async function matchTests() {
   console.log('— connect & lobby —');
-  const a = new TestClient('A', ORIGIN, null, 'k');
-  const b = new TestClient('B', ORIGIN, null, 'K');
+  const a = new TestClient('A', { initial: 'k' });
+  const b = new TestClient('B', { initial: 'K' });
   await Promise.all([a.opened, b.opened]);
   const [wa, wb] = await Promise.all([a.waitFor('welcome'), b.waitFor('welcome')]);
   assert(wa.me.initial === 'K' && wb.me.initial === 'K', 'chosen letter kept (upper-cased)');
   assert(/^\d{4}$/.test(wa.me.tag) && /^\d{4}$/.test(wb.me.tag), 'both got a 4-digit tag');
   assert(wa.me.tag !== wb.me.tag, `tags are unique (${wa.me.tag} / ${wb.me.tag})`);
-  const bad = new TestClient('BADNAME', ORIGIN, null, 'Robert');
+  const bad = new TestClient('BADNAME', { initial: 'Robert' });
   const wbad = await bad.waitFor('welcome');
   assert(wbad.me.initial === '?', 'more than one letter is refused');
   bad.close();
@@ -229,7 +163,7 @@ async function main() {
   console.log('— abuse: disallowed origin rejected —');
   let originBlocked = false;
   try {
-    const bad = new TestClient('BADORIGIN', 'https://evil.example.com');
+    const bad = new TestClient('BADORIGIN', { origin: 'https://evil.example.com' });
     await bad.opened;
   } catch {
     originBlocked = true;
@@ -238,14 +172,6 @@ async function main() {
 
   a.close();
   b.close();
-
-  await challengeTests();
-  await reconnectTests();
-  await heartbeatTests();
-  await silentKickTest();
-
-  console.log(failures === 0 ? '\nALL PASS' : `\n${failures} FAILURE(S)`);
-  process.exit(failures === 0 ? 0 : 1);
 }
 
 async function challengeTests() {
@@ -294,23 +220,6 @@ async function challengeTests() {
   await sleep(300);
 }
 
-// Pair two fresh token-carrying clients into a match.
-async function tokenMatch(tagA, tagB) {
-  const tA = crypto.randomUUID();
-  const tB = crypto.randomUUID();
-  const x = new TestClient(tagA, ORIGIN, tA);
-  const y = new TestClient(tagB, ORIGIN, tB);
-  await Promise.all([x.opened, y.opened]);
-  const [wx, wy] = await Promise.all([x.waitFor('welcome'), y.waitFor('welcome')]);
-  x.send({ t: 'enqueue' });
-  y.send({ t: 'enqueue' });
-  await Promise.all([x.waitFor('offer'), y.waitFor('offer')]);
-  x.send({ t: 'offer_response', accept: true });
-  y.send({ t: 'offer_response', accept: true });
-  const [mx, my] = await Promise.all([x.waitFor('match_start'), y.waitFor('match_start')]);
-  return { x, y, tA, tB, wx, wy, mx, my };
-}
-
 async function reconnectTests() {
   console.log('— reconnect within grace resumes the match —');
   const { x, y, tA, wx, mx, my } = await tokenMatch('G', 'H');
@@ -328,7 +237,7 @@ async function reconnectTests() {
   const paused = await y.waitFor('move_rejected');
   assert(paused.reason === 'opponent_away', 'moves are paused while opponent is away');
 
-  const x2 = new TestClient('G2', ORIGIN, tA);
+  const x2 = new TestClient('G2', { token: tA });
   await x2.opened;
   const w2 = await x2.waitFor('welcome');
   assert(w2.resumed === true, 'reconnect with same token is resumed');
@@ -341,7 +250,7 @@ async function reconnectTests() {
   void my;
 
   console.log('— a second tab with the same token takes over —');
-  const x3 = new TestClient('G3', ORIGIN, tA);
+  const x3 = new TestClient('G3', { token: tA });
   await x3.opened;
   const w3 = await x3.waitFor('welcome');
   const kicked = await x2.closed;
@@ -354,11 +263,11 @@ async function reconnectTests() {
   // drops, the retry can arrive before the server notices the old socket is
   // dead: it must take the seat over, not be closed as the stale connection.
   const pk = crypto.randomUUID();
-  const p1 = new TestClient('G4', ORIGIN, tA, 'T', pk);
+  const p1 = new TestClient('G4', { token: tA, pk });
   await p1.opened;
   await p1.waitFor('match_start');
   await x3.closed;
-  const p2 = new TestClient('G5', ORIGIN, tA, 'T', pk); // p1 is still open server-side
+  const p2 = new TestClient('G5', { token: tA, pk }); // p1 is still open server-side
   let p2Code = null;
   p2.closed.then((ev) => (p2Code = ev.code));
   await p2.opened;
@@ -386,7 +295,7 @@ async function reconnectTests() {
     await y.waitFor('opponent_away');
     const gone = await y.waitFor('match_ended', 100000);
     assert(gone.reason === 'opponent_disconnected', 'remaining player told after grace period');
-    const x4 = new TestClient('G4', ORIGIN, tA);
+    const x4 = new TestClient('G4', { token: tA });
     await x4.opened;
     const w4 = await x4.waitFor('welcome');
     assert(w4.resumed === false, 'late reconnect starts fresh');
@@ -407,14 +316,14 @@ async function reconnectTests() {
   await both.y.waitFor('opponent_away');
   both.y.close();
   await sleep(300); // let the server notice both drops
-  const j2 = new TestClient('J2', ORIGIN, both.tA);
+  const j2 = new TestClient('J2', { token: both.tA });
   const wj = await j2.waitFor('welcome');
   assert(wj.resumed === true, 'first player back is resumed');
   const msj = await j2.waitFor('match_start');
   assert(msj.state.turn === 1 && msj.turnMs === null, 'board kept, clock paused');
   const stillAway = await j2.waitFor('opponent_away');
   assert(stillAway.graceMs > 80000 && stillAway.graceMs <= 90000, `told the opponent is still away (${stillAway.graceMs}ms left)`);
-  const l2 = new TestClient('L2', ORIGIN, both.tB);
+  const l2 = new TestClient('L2', { token: both.tB });
   const wl = await l2.waitFor('welcome');
   assert(wl.resumed === true, 'second player back is resumed too');
   const msl = await l2.waitFor('match_start');
@@ -444,19 +353,19 @@ async function heartbeatTests() {
   const kicked = await hb.closed;
   assert(kicked.code === 4400, `still kicked on the 8th strike (got ${kicked.code})`);
 
-  console.log('— heartbeat: pings count toward the rate limit —');
+  console.log('— more than 100 messages in 10s get you rate limited —');
   const flood = new TestClient('FLOOD');
   await flood.opened;
   await flood.waitFor('welcome');
-  for (let i = 0; i < 101; i++) flood.send({ t: 'ping' });
+  for (let i = 0; i < 101; i++) flood.send({ t: 'sync' });
   const limited = await flood.closed;
-  assert(limited.code === 4429, `101 pings in 10s get you rate limited (got ${limited.code})`);
+  assert(limited.code === 4429, `closed with 4429 (got ${limited.code})`);
 }
 
 // A raw WebSocket that reads but never answers the server's close frame —
 // like a client on a dead network, or a hostile one.
 function silentClient() {
-  const u = new globalThis.URL(URL.replace(/^ws/, 'http'));
+  const u = new URL(`${BASE_URL}/parties/lobby/global`);
   const key = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString('base64');
   return new Promise((resolve, reject) => {
     const req = (u.protocol === 'https:' ? https : http).request({
@@ -468,7 +377,7 @@ function silentClient() {
         Upgrade: 'websocket',
         'Sec-WebSocket-Version': '13',
         'Sec-WebSocket-Key': key,
-        Origin: ORIGIN,
+        Origin: BASE_URL,
       },
     });
     req.on('upgrade', (_res, socket) => {
@@ -505,7 +414,14 @@ async function silentKickTest() {
   s.destroy();
 }
 
-main().catch((err) => {
-  console.error('smoke test crashed:', err);
-  process.exit(1);
+const PARTS = {
+  match: matchTests,
+  challenge: challengeTests,
+  reconnect: reconnectTests,
+  heartbeat: heartbeatTests,
+  silent: silentKickTest,
+};
+
+await run(async () => {
+  for (const part of process.env.SMOKE_PARTS?.split(',') ?? Object.keys(PARTS)) await PARTS[part]();
 });

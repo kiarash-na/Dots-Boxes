@@ -1,9 +1,10 @@
-// ─── Worker entry: health check and the online lobby ───────────────────────
+// ─── Worker entry: health check, limits and the online lobby ───────────────
 //
 // The page itself is served as static assets. Only `/parties/*`, `/health` and
 // `/assets/*` run this code (see `runWorkerFirst` in cloudflare.config.ts).
 
 import { isRoom } from '../src/shared/protocol';
+import { VISITOR_HEADER, visitorKey } from './visitor';
 
 export { Lobby } from './lobby';
 
@@ -51,15 +52,14 @@ export default {
       return new Response('Forbidden origin', { status: 403 });
     }
 
-    // Every socket must get its own connection id, so the server picks it.
-    // partysocket sends a `_pk` id and reuses it on every reconnect: a retry
-    // that arrives before the server has noticed the old socket died would
-    // share that socket's id, and the lobby would close the new connection
-    // as the "stale" one — the player could never get back into their game.
-    if (url.searchParams.has('_pk')) {
-      url.searchParams.delete('_pk');
-      request = new Request(url, request);
+    // A page stuck in a reconnect loop must not keep the lobby busy.
+    const visitor = visitorKey(request.headers.get('CF-Connecting-IP'));
+    const { success } = await env.CONNECT_LIMIT.limit({ key: visitor });
+    if (!success) {
+      return new Response('Too many connections', { status: 429, headers: { 'Retry-After': '60' } });
     }
+    request = new Request(request);
+    request.headers.set(VISITOR_HEADER, visitor);
 
     return ctx.exports.Lobby.getByName(room, { locationHint: 'weur' }).fetch(request);
   },

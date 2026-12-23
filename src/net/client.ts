@@ -1,5 +1,7 @@
 // ─── Online client — typed wrapper around the lobby WebSocket ───────────────
-// PartySocket handles reconnects with backoff. Every connection carries this
+// PartySocket reconnects on its own. The pauses in between are ours: they grow
+// up to a minute, so a tab that cannot get in does not keep knocking, and end
+// early when the network or the player comes back. Every connection carries this
 // tab's secret token, so after a drop the server can hand back a held match
 // seat: `welcome.resumed` says whether it did. A non-resumed `welcome` means
 // the server treats us as brand new.
@@ -38,6 +40,12 @@ import type { ClientMessage, Room, ServerMessage } from '../shared/protocol';
 export type ConnectionStatus = 'connecting' | 'open' | 'closed' | 'replaced';
 
 const HEARTBEAT_TICK_MS = 5_000;
+/** Pause before the n-th attempt in a row: about 1 s, then 2, 3, 6, 10 … up to a minute. */
+const pauseMs = (attempt: number) =>
+  // Random, so that all tabs do not return in step after an outage.
+  Math.min(60_000, 1_000 * 1.8 ** (attempt - 1)) * (0.5 + Math.random());
+/** A connection that lasted this long was a good one: the pauses start over. */
+const STABLE_MS = 5_000;
 /** A ping must have gone unanswered at least this long before we give up. */
 const PONG_WAIT_MS = 10_000;
 
@@ -49,23 +57,37 @@ export class OnlineClient {
   private lastReceived = Date.now(); // anything from the server, pongs included
   private lastPing = 0;
   private unansweredSince: number | null = null; // first ping since lastReceived
+  private failures = 0; // connections lost or refused in a row
+  private openedAt: number | null = null;
+  private endPause: (() => void) | null = null; // set while waiting to try again
 
   constructor(initial: string, room: Room = ROOMS.dots) {
+    const token = sessionToken();
     this.socket = new PartySocket({
       host: window.location.host, // the Worker that serves this page also runs the lobby
       protocol: window.location.protocol === 'https:' ? 'wss' : 'ws',
       party: 'lobby', // the Worker answers at /parties/lobby/<room>
       room, // one lobby per game: everyone playing it sees everyone
-      query: { token: sessionToken(), initial },
+      query: async () => {
+        await this.pause(); // before every attempt
+        return { token, initial };
+      },
+      minReconnectionDelay: 0,
+      maxReconnectionDelay: 0,
+      connectionTimeout: 10_000,
     });
     this.socket.addEventListener('open', () => {
       this.heard();
       this.lastPing = Date.now();
+      this.openedAt = Date.now();
       this.emitStatus('open');
     });
     this.socket.addEventListener('close', (ev) => {
+      if (this.openedAt !== null && Date.now() - this.openedAt >= STABLE_MS) this.failures = 0;
+      this.openedAt = null;
+      this.failures++;
       if (ev.code === 4409) {
-        this.socket.close(); // another tab owns this session now — stop retrying
+        this.close(); // another tab owns this session now — stop retrying
         this.emitStatus('replaced');
       } else {
         this.emitStatus('closed');
@@ -83,7 +105,27 @@ export class OnlineClient {
       }
     });
     this.heartbeat = setInterval(this.checkHeartbeat, HEARTBEAT_TICK_MS);
+    window.addEventListener('online', this.retryNow);
+    document.addEventListener('visibilitychange', this.retryNow);
   }
+
+  private pause(): Promise<void> {
+    if (this.failures === 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, pauseMs(this.failures));
+      this.endPause = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+    });
+  }
+
+  /** The network or the player is back: don't sit out a long pause. */
+  private retryNow = () => {
+    if (document.visibilityState !== 'visible') return;
+    this.endPause?.();
+    this.endPause = null;
+  };
 
   private heard() {
     this.lastReceived = Date.now();
@@ -101,6 +143,7 @@ export class OnlineClient {
       now - this.unansweredSince >= PONG_WAIT_MS
     ) {
       this.unansweredSince = null;
+      this.failures = 0;
       this.socket.reconnect(); // the server hands our held seat back
       return;
     }
@@ -159,6 +202,9 @@ export class OnlineClient {
 
   close() {
     clearInterval(this.heartbeat);
+    window.removeEventListener('online', this.retryNow);
+    document.removeEventListener('visibilitychange', this.retryNow);
+    this.endPause?.();
     this.socket.close();
   }
 }

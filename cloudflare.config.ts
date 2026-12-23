@@ -15,6 +15,12 @@ export default defineConfig({
     },
     env: {
       ASSETS: bindings.assets(),
+      // New lobby connections per visitor. A reconnecting tab needs a handful a
+      // minute; the room is for schools and offices that share one address.
+      CONNECT_LIMIT: bindings.rateLimit({
+        namespace: '7301',
+        simple: { limit: 60, period: 60 },
+      }),
     },
     exports: {
       Lobby: exports.durableObject({ storage: 'sqlite' }),

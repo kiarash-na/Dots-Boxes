@@ -11,11 +11,21 @@
 // continues. Turns are limited to TURN_MS — on timeout the server plays a
 // random legal move for the idle player.
 //
-// Restarts: every deploy, runtime update or eviction restarts this object and
-// wipes its memory, so live matches are written through to Durable Object
-// storage on every change and restored in onStart(). All sockets are gone
-// after a restart, so restored seats start "away" and are held like any
-// dropped player's — whoever comes back in time gets their game back.
+// Sleeping: Cloudflare removes this object from memory whenever nothing
+// happens (hibernation) and keeps the sockets open meanwhile, so an idle lobby
+// costs nothing. That only works without setTimeout, and nothing may live in
+// memory alone:
+//   · what belongs to one connection is attached to its WebSocket,
+//   · matches, open offers and the queue are written to storage,
+//   · every deadline (offer, turn, held seat, cooldown) is a stored timestamp,
+//     and one alarm wakes the object for the earliest of them,
+//   · heartbeat pings are answered by the runtime without waking the object.
+// The fields of this class are a copy of all that, rebuilt by load().
+//
+// Restarts: a deploy or crash also starts over with load(), but then the
+// sockets are gone too. A player in a match without a socket is treated like
+// anyone who just dropped: their seat is held, and whoever comes back in time
+// gets their game back.
 //
 // Identity: players pick a single letter; the server adds a random 4-digit
 // tag. Besides the FIFO queue, a player may challenge a specific lobby player
@@ -26,8 +36,7 @@
 // is shared; only the game itself differs. In Snakes & Ladders the client
 // asks to roll and the server rolls the dice, so nobody can pick their roll.
 
-import { Server } from 'partyserver';
-import type { Connection, ConnectionContext } from 'partyserver';
+import { DurableObject } from 'cloudflare:workers';
 import { chooseMove } from '../src/game/bot';
 import { applyMove, newGame } from '../src/game/engine';
 import type { Edge, GameState, PlayerId } from '../src/game/engine';
@@ -45,6 +54,7 @@ import {
   TURN_MS,
 } from '../src/shared/protocol';
 import type {
+  ClientMessage,
   LobbyPlayer,
   NetState,
   OfferKind,
@@ -54,6 +64,7 @@ import type {
 import { parseSnlState } from '../src/shared/snlState';
 import { deserializeState, serializeState } from '../src/shared/state';
 import { parseInitial, randomTag } from './names';
+import { VISITOR_HEADER } from './visitor';
 
 const OFFER_TTL_MS = 15_000; // match offer expires if not answered
 const OFFER_COOLDOWN_MS = 20_000; // declining/ignoring pauses your next offer
@@ -62,7 +73,15 @@ const RATE_MAX_MESSAGES = 100; // … per window, per connection (humans peak ~5
 const MAX_MESSAGE_BYTES = 2048; // every legit message is well under 200 bytes
 const MAX_STRIKES = 8; // malformed messages before the connection is dropped
 const TOKEN_RE = /^[A-Za-z0-9-]{16,64}$/;
-const MATCH_KEY = 'match:'; // storage key prefix: one record per live match
+const MAX_CLIENTS = 200; // connections per lobby
+const MAX_CLIENTS_PER_VISITOR = 20; // … and per network address (a school or office shares one)
+const SILENT_MS = 5 * 60_000; // no sign of life for this long: makes room when the lobby is full
+
+// Storage keys
+const MATCH_KEY = 'match:'; // prefix: one record per live match
+const OFFER_KEY = 'offer:'; // prefix: one record per open offer
+const QUEUE_KEY = 'queue'; // connection ids, front of the queue first
+const ROOM_KEY = 'room'; // which game this lobby is for
 
 type ClientStatus = 'idle' | 'queued' | 'offered' | 'playing';
 
@@ -70,8 +89,10 @@ type AnyState = GameState | SnlState;
 const isSnl = (s: AnyState): s is SnlState => 'positions' in s;
 const freshLike = (s: AnyState): AnyState => (isSnl(s) ? newSnlGame(2, SNL_ONLINE_RULES) : newGame());
 
+/** Everything about one connection. Attached to its WebSocket, so plain data only. */
 interface ClientInfo {
   id: string;
+  connectedAt: number;
   token: string | null; // reconnect secret from the URL (null: no resume)
   me: PublicPlayer;
   status: ClientStatus;
@@ -82,7 +103,7 @@ interface ClientInfo {
   windowCount: number;
   strikes: number;
   challengesSent: number[]; // timestamps, for the per-sender challenge budget
-  challengeBlocks: Map<string, number>; // target tag → no re-challenge before
+  challengeBlocks: Record<string, number>; // target tag → no re-challenge before
 }
 
 interface PendingOffer {
@@ -90,8 +111,8 @@ interface PendingOffer {
   kind: OfferKind;
   players: [string, string]; // for a challenge, players[0] is the challenger
   prevStatus: [ClientStatus, ClientStatus]; // restored when a challenge falls through
-  accepted: Set<string>;
-  timer: ReturnType<typeof setTimeout>;
+  accepted: string[];
+  expiresAt: number; // epoch ms
 }
 
 interface Seat {
@@ -99,7 +120,6 @@ interface Seat {
   token: string | null;
   me: PublicPlayer;
   awayUntil: number | null; // while disconnected: epoch ms the held seat is released
-  awayTimer: ReturnType<typeof setTimeout> | null; // fires at awayUntil
 }
 
 interface Match {
@@ -107,49 +127,86 @@ interface Match {
   seats: [Seat, Seat]; // seats[0] plays Red (side 0) and moves first
   state: AnyState;
   rematchVotes: Set<string>; // tokens (or ids) of players who want a rematch
-  turnTimer: ReturnType<typeof setTimeout> | null;
   turnDeadline: number | null; // epoch ms, null when paused / over
 }
 
-/** A match as written to storage — enough to resume it after a restart. */
+/** A match as written to storage. */
 interface StoredMatch {
-  v: 1;
+  v: 2;
   id: string;
-  // Index = side (0 plays Red). Only matches where both seats carry a token
-  // are stored: nobody else could ever claim a seat back.
-  seats: [StoredSeat, StoredSeat];
+  seats: [Seat, Seat]; // index = side (0 plays Red)
   state: NetState | SnlState; // SnlState is plain JSON already
-  rematchVotes: string[]; // tokens
-  turnDeadline: number | null; // absolute epoch ms
-  savedAt: number;
-}
-
-interface StoredSeat {
-  token: string;
-  me: PublicPlayer;
-  awayUntil: number | null; // absolute epoch ms
+  rematchVotes: string[];
+  turnDeadline: number | null;
 }
 
 const voteKey = (s: Seat) => s.token ?? s.id;
 const isAway = (s: Seat) => s.awayUntil !== null;
 
-/** Rebuild a stored seat, or null if the record is not one we wrote. */
-function parseStoredSeat(raw: unknown): StoredSeat | null {
+/** A stored seat, or null if the record is not one we wrote. */
+function parseStoredSeat(raw: unknown): Seat | null {
   if (!raw || typeof raw !== 'object') return null;
-  const s = raw as Partial<StoredSeat>;
-  if (typeof s.token !== 'string' || !TOKEN_RE.test(s.token)) return null;
+  const s = raw as Partial<Seat>;
+  if (typeof s.id !== 'string') return null;
+  if (s.token !== null && (typeof s.token !== 'string' || !TOKEN_RE.test(s.token))) return null;
   if (!s.me || typeof s.me.initial !== 'string' || !/^[A-Z?]$/.test(s.me.initial)) return null;
   if (typeof s.me.tag !== 'string' || !/^\d{4}$/.test(s.me.tag)) return null;
   if (s.awayUntil !== null && typeof s.awayUntil !== 'number') return null;
-  return { token: s.token, me: { initial: s.me.initial, tag: s.me.tag }, awayUntil: s.awayUntil };
+  return {
+    id: s.id,
+    token: s.token,
+    me: { initial: s.me.initial, tag: s.me.tag },
+    awayUntil: s.awayUntil,
+  };
 }
 
-export class Lobby extends Server {
-  clients = new Map<string, ClientInfo>();
-  queue: string[] = []; // FIFO connection ids
-  offers = new Map<string, PendingOffer>();
-  matches = new Map<string, Match>();
-  cooldownTimer: ReturnType<typeof setTimeout> | null = null;
+/** A stored match, or null when it is malformed. */
+function parseStoredMatch(key: string, raw: unknown): Match | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Partial<StoredMatch>;
+  if (r.v !== 2 || typeof r.id !== 'string' || key !== MATCH_KEY + r.id) return null;
+  if (!Array.isArray(r.seats) || r.seats.length !== 2) return null;
+  const [a, b] = r.seats.map(parseStoredSeat);
+  if (!a || !b) return null;
+  try {
+    return {
+      id: r.id,
+      seats: [a, b],
+      state:
+        r.state && typeof r.state === 'object' && 'positions' in r.state
+          ? parseSnlState(r.state)
+          : deserializeState(r.state as NetState),
+      rematchVotes: new Set(Array.isArray(r.rematchVotes) ? r.rematchVotes : []),
+      turnDeadline: typeof r.turnDeadline === 'number' ? r.turnDeadline : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export class Lobby extends DurableObject<Env> {
+  private room: string | undefined; // set by the first connection
+  private clients = new Map<string, ClientInfo>();
+  private sockets = new Map<string, WebSocket>();
+  private queue: string[] = []; // FIFO connection ids
+  private offers = new Map<string, PendingOffer>();
+  private matches = new Map<string, Match>();
+  private alarmAt: number | null = null; // when the alarm is set to fire
+  private saved = new Map<string, string>(); // last written form, to write changes only
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.setWebSocketAutoResponse(
+      new WebSocketRequestResponsePair(
+        JSON.stringify({ t: 'ping' } satisfies ClientMessage),
+        JSON.stringify({ t: 'pong' } satisfies ServerMessage)
+      )
+    );
+    void ctx.blockConcurrencyWhile(async () => {
+      this.alarmAt = await ctx.storage.getAlarm();
+      this.load();
+    });
+  }
 
   // ── small helpers ────────────────────────────────────────────────────────
 
@@ -158,30 +215,31 @@ export class Lobby extends Server {
    * may never finish) throws in workerd; uncaught, that aborted whatever
    * handler was running — including every new player's connect.
    */
-  private sendRaw(conn: Connection | undefined, raw: string) {
+  private sendRaw(ws: WebSocket | undefined, raw: string) {
     try {
-      conn?.send(raw);
+      ws?.send(raw);
     } catch {
       // closed or closing — nothing to deliver
     }
   }
 
   private sendTo(id: string, msg: ServerMessage) {
-    this.sendRaw(this.getConnection(id), JSON.stringify(msg));
+    this.sendRaw(this.sockets.get(id), JSON.stringify(msg));
   }
 
-  private closeQuietly(conn: Connection | undefined, code: number, reason: string) {
+  private closeQuietly(ws: WebSocket | undefined, code: number, reason: string) {
     try {
-      conn?.close(code, reason);
+      ws?.close(code, reason);
     } catch {
       // already closed
     }
   }
 
   /** Disconnect a client and forget it now, not when its close completes. */
-  private kick(conn: Connection, code: number, reason: string) {
-    this.dropClient(conn.id);
-    this.closeQuietly(conn, code, reason);
+  private kick(c: ClientInfo, code: number, reason: string) {
+    const ws = this.sockets.get(c.id);
+    this.dropClient(c.id);
+    this.closeQuietly(ws, code, reason);
   }
 
   private broadcastLobby() {
@@ -190,7 +248,8 @@ export class Lobby extends Server {
       status:
         c.status === 'playing' ? 'playing' : c.status === 'idle' ? 'idle' : 'queued',
     }));
-    this.broadcast(JSON.stringify({ t: 'lobby', players } satisfies ServerMessage));
+    const raw = JSON.stringify({ t: 'lobby', players } satisfies ServerMessage);
+    for (const ws of this.sockets.values()) this.sendRaw(ws, raw);
   }
 
   private sendQueuePositions() {
@@ -206,146 +265,260 @@ export class Lobby extends Server {
     if (i !== -1) this.queue.splice(i, 1);
   }
 
-  private strike(c: ClientInfo, conn: Connection) {
-    if (++c.strikes >= MAX_STRIKES) this.kick(conn, 4400, 'Too many invalid messages');
+  private strike(c: ClientInfo) {
+    if (++c.strikes >= MAX_STRIKES) this.kick(c, 4400, 'Too many invalid messages');
   }
 
-  // ── persistence: live matches survive restarts ──────────────────────────
-  // Write-through on every change; writes are cheap and never awaited (the
-  // runtime holds outgoing messages until they are durable). Only matches
-  // live in storage: presence, the queue and offers are rebuilt as players
-  // reconnect.
+  // ── persistence ──────────────────────────────────────────────────────────
+  // Every event runs through handle(): first whatever has fallen due, then the
+  // event itself, then the changes are saved. Storage calls are synchronous,
+  // and the runtime holds outgoing messages until the writes are durable.
+
+  private handle(event?: () => void) {
+    try {
+      this.runDue();
+      event?.();
+    } finally {
+      this.save();
+    }
+  }
+
+  private save() {
+    // Per connection: attached to the socket.
+    for (const [id, ws] of this.sockets) {
+      const c = this.clients.get(id);
+      if (c && this.changed(id, c)) this.attach(ws, c);
+    }
+    // Offers and the queue. Matches are saved where they change (saveMatch).
+    for (const o of this.offers.values()) {
+      if (this.changed(OFFER_KEY + o.id, o)) this.ctx.storage.kv.put(OFFER_KEY + o.id, o);
+    }
+    if (this.changed(QUEUE_KEY, this.queue)) this.ctx.storage.kv.put(QUEUE_KEY, this.queue);
+    this.scheduleAlarm();
+  }
+
+  private attach(ws: WebSocket, c: ClientInfo | null) {
+    try {
+      ws.serializeAttachment(c);
+    } catch {
+      // already closed: its close event follows
+    }
+  }
+
+  private changed(key: string, value: unknown): boolean {
+    const now = JSON.stringify(value);
+    if (this.saved.get(key) === now) return false;
+    this.saved.set(key, now);
+    return true;
+  }
+
+  private forgetOffer(id: string) {
+    this.offers.delete(id);
+    this.saved.delete(OFFER_KEY + id);
+    this.ctx.storage.kv.delete(OFFER_KEY + id);
+  }
 
   private saveMatch(m: Match) {
     if (this.matches.get(m.id) !== m) return; // already over
-    const [a, b] = m.seats;
-    if (!a.token || !b.token) return; // no token, no resume — nothing worth keeping
     const record: StoredMatch = {
-      v: 1,
+      v: 2,
       id: m.id,
-      seats: [
-        { token: a.token, me: a.me, awayUntil: a.awayUntil },
-        { token: b.token, me: b.me, awayUntil: b.awayUntil },
-      ],
+      seats: m.seats,
       state: isSnl(m.state) ? m.state : serializeState(m.state),
       rematchVotes: [...m.rematchVotes],
       turnDeadline: m.turnDeadline,
-      savedAt: Date.now(),
     };
-    this.ctx.storage
-      .put(MATCH_KEY + m.id, record)
-      .catch((err) => console.error('lobby: saving match failed', err));
+    this.ctx.storage.kv.put(MATCH_KEY + m.id, record);
   }
 
   private forgetMatch(id: string) {
-    this.ctx.storage
-      .delete(MATCH_KEY + id)
-      .catch((err) => console.error('lobby: deleting match failed', err));
+    this.matches.delete(id);
+    this.ctx.storage.kv.delete(MATCH_KEY + id);
   }
 
   /**
-   * Runs once per start, before any connection is accepted. It must never
-   * throw: a failing onStart would refuse every player's connect.
+   * Rebuild everything after sleeping or a restart. Runs before any event is
+   * delivered and must not throw: that would refuse every player's connect.
    */
-  async onStart() {
+  private load() {
     try {
-      const now = Date.now();
-      const records = await this.ctx.storage.list({ prefix: MATCH_KEY });
-      const dead: string[] = [];
-      for (const [key, raw] of records) {
-        const m = this.reviveMatch(key, raw, now);
-        if (!m) {
-          dead.push(key);
-          continue;
-        }
-        this.matches.set(m.id, m);
-        this.saveMatch(m); // pin the new hold deadlines
+      const { kv } = this.ctx.storage;
+      this.room = kv.get<string>(ROOM_KEY);
+      for (const ws of this.ctx.getWebSockets()) {
+        const c = ws.deserializeAttachment() as ClientInfo | null; // null: dropped, still closing
+        if (!c || ws.readyState !== WebSocket.OPEN) continue;
+        this.clients.set(c.id, c);
+        this.sockets.set(c.id, ws);
       }
-      for (let i = 0; i < dead.length; i += 128) {
-        await this.ctx.storage.delete(dead.slice(i, i + 128));
+      for (const [key, raw] of [...kv.list({ prefix: MATCH_KEY })]) {
+        const m = parseStoredMatch(key, raw);
+        if (m) this.matches.set(m.id, m);
+        else kv.delete(key);
       }
-      if (records.size) {
-        console.log(`lobby: restored ${this.matches.size} match(es), dropped ${dead.length}`);
+      for (const [, offer] of kv.list<PendingOffer>({ prefix: OFFER_KEY })) {
+        this.offers.set(offer.id, offer);
+        this.changed(OFFER_KEY + offer.id, offer); // already stored like this
       }
+      this.queue = kv.get<string[]>(QUEUE_KEY) ?? [];
+      this.changed(QUEUE_KEY, this.queue);
+      console.log(
+        `lobby ${this.room ?? '(new)'}: awake with ${this.clients.size} player(s), ${this.matches.size} match(es)`
+      );
+      this.dropMissing();
     } catch (err) {
-      console.error('lobby: restoring matches failed', err);
+      console.error('lobby: loading failed', err);
     }
   }
 
-  /**
-   * Turn a stored record back into a live match with both seats held, or
-   * null when it is malformed or no seat could still be claimed in time.
-   */
-  private reviveMatch(key: string, raw: unknown, now: number): Match | null {
-    if (!raw || typeof raw !== 'object') return null;
-    const r = raw as Partial<StoredMatch>;
-    if (r.v !== 1 || typeof r.id !== 'string' || key !== MATCH_KEY + r.id) return null;
-    if (!Array.isArray(r.seats) || r.seats.length !== 2) return null;
-    const seats = r.seats.map(parseStoredSeat);
-    if (!seats[0] || !seats[1] || seats[0].token === seats[1].token) return null;
-    let state: AnyState;
-    try {
-      state =
-        r.state && typeof r.state === 'object' && 'positions' in r.state
-          ? parseSnlState(r.state)
-          : deserializeState(r.state as NetState);
-    } catch {
-      return null;
+  /** After a restart: whoever has no socket any more is gone. */
+  private dropMissing() {
+    const now = Date.now();
+    const here = (id: string) => this.clients.has(id);
+
+    for (const m of [...this.matches.values()]) {
+      const missing = m.seats.filter((s) => !isAway(s) && !here(s.id));
+      if (!missing.length) continue;
+      // When did the previous instance die? Not after any deadline it had
+      // pending: at each one it would have written a newer record (a timed-out
+      // turn is auto-played, an expired seat ends the match). So the socket was
+      // lost by `lastAlive` at the latest, and the seat is held from then.
+      const deadlines = [m.turnDeadline, ...m.seats.map((s) => s.awayUntil)].filter(
+        (t): t is number => t !== null
+      );
+      const lastAlive = Math.min(now, ...deadlines);
+      const lost = missing.find((s) => !s.token); // nobody could ever claim this seat back
+      if (lost) this.endMatch(m.id, lost.id, 'opponent_disconnected');
+      else for (const s of missing) this.holdSeat(m, s, lastAlive + RECONNECT_GRACE_MS);
     }
 
-    // When did the previous instance die? Not after any deadline it had
-    // pending: at each one it would have written a newer record (a timed-out
-    // turn is auto-played, an expired seat ends the match). So a seat that
-    // was connected lost its socket by `lastAlive` at the latest, and is held
-    // for the usual grace from then. If any seat's hold already ran out —
-    // the object sat evicted for a while — the match would have ended: drop it.
-    const deadlines = [r.turnDeadline, seats[0].awayUntil, seats[1].awayUntil].filter(
-      (t): t is number => typeof t === 'number'
-    );
-    const lastAlive = Math.min(now, ...deadlines);
-    const holds = seats.map((s) => s!.awayUntil ?? lastAlive + RECONNECT_GRACE_MS);
-    if (holds.some((t) => t <= now)) return null;
+    this.queue = this.queue.filter(here);
+    for (const o of [...this.offers.values()]) {
+      const gone = o.players.find((id) => !here(id));
+      if (gone !== undefined) this.resolveOffer(o.id, gone, true);
+    }
+  }
 
-    const tokens = new Set(seats.map((s) => s!.token));
-    const m: Match = {
-      id: r.id,
-      seats: [0, 1].map((i) => ({
-        id: `restored:${i}`, // never a real connection id
-        token: seats[i]!.token,
-        me: seats[i]!.me,
-        awayUntil: null,
-        awayTimer: null,
-      })) as [Seat, Seat],
-      state,
-      rematchVotes: new Set(
-        (Array.isArray(r.rematchVotes) ? r.rematchVotes : []).filter((t) => tokens.has(t))
-      ),
-      turnTimer: null,
-      turnDeadline: null, // paused until both players are back
-    };
-    m.seats.forEach((s, i) => this.holdSeatUntil(m, s, holds[i]));
-    return m;
+  // ── deadlines: one alarm for the earliest ────────────────────────────────
+
+  /** Do everything whose time has come. */
+  private runDue() {
+    const now = Date.now();
+    for (const o of [...this.offers.values()]) {
+      if (o.expiresAt <= now) this.resolveOffer(o.id, null, false);
+    }
+    for (const m of [...this.matches.values()]) {
+      const expired = m.seats.find((s) => s.awayUntil !== null && s.awayUntil <= now);
+      if (expired) this.endMatch(m.id, expired.id, 'opponent_disconnected');
+      else if (m.turnDeadline !== null && m.turnDeadline <= now) this.playForIdle(m);
+    }
+    let cooledDown = false;
+    for (const c of this.clients.values()) {
+      if (c.cooldownUntil === 0 || c.cooldownUntil > now) continue;
+      c.cooldownUntil = 0;
+      cooledDown = true;
+    }
+    if (cooledDown) this.matchmake(); // those players get offers again
+  }
+
+  private nextDeadline(): number {
+    let next = Infinity;
+    for (const o of this.offers.values()) next = Math.min(next, o.expiresAt);
+    for (const m of this.matches.values()) {
+      for (const t of [m.turnDeadline, m.seats[0].awayUntil, m.seats[1].awayUntil]) {
+        if (t !== null) next = Math.min(next, t);
+      }
+    }
+    for (const c of this.clients.values()) {
+      if (c.status === 'queued' && c.cooldownUntil > 0) next = Math.min(next, c.cooldownUntil);
+    }
+    return next;
+  }
+
+  /**
+   * Only ever moves the alarm forward. One that turns out to be too early (the
+   * player moved in time) finds nothing to do and sets the next: cheaper than
+   * a write on every move.
+   */
+  private scheduleAlarm() {
+    const next = this.nextDeadline();
+    if (next === Infinity || (this.alarmAt !== null && this.alarmAt <= next)) return;
+    this.alarmAt = next;
+    void this.ctx.storage.setAlarm(next);
+  }
+
+  alarm() {
+    this.alarmAt = null;
+    this.handle();
   }
 
   // ── lifecycle ────────────────────────────────────────────────────────────
 
-  onConnect(conn: Connection, ctx: ConnectionContext) {
-    let token: string | null = null;
-    try {
-      const t = new URL(ctx.request.url).searchParams.get('token');
-      if (t && TOKEN_RE.test(t)) token = t;
-    } catch {
-      // no / malformed URL — treat as a fresh, non-resumable client
+  /** The Worker forwards every accepted WebSocket handshake here. */
+  fetch(request: Request): Response {
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      return new Response('Expected a WebSocket', { status: 426 });
+    }
+    const url = new URL(request.url);
+    const visitor = request.headers.get(VISITOR_HEADER) ?? 'unknown';
+    const t = url.searchParams.get('token');
+    const token = t && TOKEN_RE.test(t) ? t : null; // null: a client that cannot resume
+    const { 0: client, 1: server } = new WebSocketPair();
+
+    if (this.room === undefined) {
+      this.room = url.pathname.split('/').pop()!;
+      this.ctx.storage.kv.put(ROOM_KEY, this.room);
     }
 
+    let refused: Response | null = null;
+    this.handle(() => {
+      // Someone coming back replaces their old connection or takes their held
+      // seat, so they always get in.
+      const known =
+        token !== null &&
+        (this.findAwaySeat(token) !== null ||
+          [...this.clients.values()].some((c) => c.token === token));
+      refused = known ? null : this.refuse(visitor);
+      if (refused) return;
+      // Always our own id: partysocket reuses its `_pk` on every reconnect, and
+      // a retry can arrive before we notice that the old socket died.
+      const id = crypto.randomUUID();
+      this.ctx.acceptWebSocket(server, [id, visitor]);
+      this.join(id, server, token, url.searchParams.get('initial'));
+    });
+    return refused ?? new Response(null, { status: 101, webSocket: client });
+  }
+
+  /** Is there room for one more connection from this visitor? */
+  private refuse(visitor: string): Response | null {
+    const full = () => this.clients.size >= MAX_CLIENTS;
+    const tooMany = () =>
+      this.ctx.getWebSockets(visitor).filter((ws) => ws.deserializeAttachment() !== null).length >=
+      MAX_CLIENTS_PER_VISITOR;
+    if (full() || tooMany()) this.dropSilent();
+    if (tooMany()) return new Response('Too many connections', { status: 429 });
+    if (full()) return new Response('Lobby full', { status: 503 });
+    return null;
+  }
+
+  /** Close connections that have shown no sign of life for a long time. */
+  private dropSilent() {
+    const limit = Date.now() - SILENT_MS;
+    for (const [id, ws] of [...this.sockets]) {
+      const c = this.clients.get(id);
+      const lastPing = this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0;
+      if (c && Math.max(c.connectedAt, c.windowStart, lastPing) < limit) {
+        this.kick(c, 4408, 'No sign of life');
+      }
+    }
+  }
+
+  private join(id: string, ws: WebSocket, token: string | null, initial: string | null) {
     if (token) {
       // Same tab reconnecting before the server noticed the old socket died
       // (or a duplicated tab): the newest connection wins.
       const stale = [...this.clients.values()].find((c) => c.token === token);
       if (stale) {
-        const old = this.getConnection(stale.id);
-        this.dropClient(stale.id);
-        if (old !== conn) this.closeQuietly(old, 4409, 'Replaced by a newer connection');
+        this.kick(stale, 4409, 'Replaced by a newer connection');
       }
     }
 
@@ -357,37 +530,44 @@ export class Lobby extends Server {
       // Held seats (including ones restored after a restart) keep their tags.
       const taken = new Set([...this.clients.values()].map((c) => c.me.tag));
       for (const m of this.matches.values()) for (const s of m.seats) taken.add(s.me.tag);
-      let initial: string | null = null;
-      try {
-        initial = new URL(ctx.request.url).searchParams.get('initial');
-      } catch {
-        // fall through to the placeholder
-      }
       me = { initial: parseInitial(initial), tag: randomTag(taken) };
     }
-    this.clients.set(conn.id, {
-      id: conn.id,
+    const now = Date.now();
+    this.sockets.set(id, ws);
+    this.clients.set(id, {
+      id,
+      connectedAt: now,
       token,
       me,
       status: 'idle',
       cooldownUntil: 0,
       matchId: null,
       offerId: null,
-      windowStart: Date.now(),
+      windowStart: now,
       windowCount: 0,
       strikes: 0,
       challengesSent: [],
-      challengeBlocks: new Map(),
+      challengeBlocks: {},
     });
-    this.sendTo(conn.id, { t: 'welcome', id: conn.id, me, resumed: !!seat });
-    if (seat) this.resumeSeat(conn.id, seat.match, seat.side);
+    this.sendTo(id, { t: 'welcome', id, me, resumed: !!seat });
+    if (seat) this.resumeSeat(id, seat.match, seat.side);
     this.broadcastLobby();
     this.sendQueuePositions();
   }
 
-  onClose(conn: Connection) {
-    if (!this.clients.has(conn.id)) return;
-    this.dropClient(conn.id);
+  webSocketClose(ws: WebSocket, code: number, reason: string) {
+    this.handle(() => this.dropSocket(ws));
+    // Complete the close handshake. 1005, 1006 and 1015 mean there was no close
+    // frame, and may not be sent.
+    if (code !== 1005 && code !== 1006 && code !== 1015) this.closeQuietly(ws, code, reason);
+  }
+
+  webSocketError(ws: WebSocket) {
+    this.handle(() => this.dropSocket(ws));
+  }
+
+  private dropSocket(ws: WebSocket) {
+    this.dropClient(this.ctx.getTags(ws)[0]); // the first tag is the connection id
   }
 
   /** A connection is gone: hold its match seat (if resumable), clean up the rest. */
@@ -397,43 +577,49 @@ export class Lobby extends Server {
     if (c.offerId) this.resolveOffer(c.offerId, id, true);
     if (c.matchId) {
       const m = this.matches.get(c.matchId);
-      if (m && c.token) this.holdSeat(m, id);
+      const seat = m?.seats.find((s) => s.id === id);
+      if (m && seat && c.token) this.holdSeat(m, seat, Date.now() + RECONNECT_GRACE_MS);
       else this.endMatch(c.matchId, id, 'opponent_disconnected');
     }
     this.removeFromQueue(id);
+    const ws = this.sockets.get(id);
+    if (ws) this.attach(ws, null); // it may take a while to close
+    this.sockets.delete(id);
     this.clients.delete(id);
+    this.saved.delete(id);
     this.broadcastLobby();
     this.sendQueuePositions();
     this.matchmake();
   }
 
-  onError(conn: Connection) {
-    this.onClose(conn);
-  }
-
   // ── messages ─────────────────────────────────────────────────────────────
 
-  onMessage(conn: Connection, raw: string) {
-    const c = this.clients.get(conn.id);
-    if (!c) return this.closeQuietly(conn, 4401, 'Unknown connection');
+  webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
+    this.handle(() => {
+      const c = this.clients.get(this.ctx.getTags(ws)[0]);
+      if (c) this.receive(c, raw);
+      else this.closeQuietly(ws, 4401, 'Unknown connection');
+    });
+  }
 
+  private receive(c: ClientInfo, raw: string | ArrayBuffer) {
     // Rate limit: a real player sends a handful of messages per game.
     const now = Date.now();
     if (now - c.windowStart > RATE_WINDOW_MS) {
       c.windowStart = now;
       c.windowCount = 0;
     }
-    if (++c.windowCount > RATE_MAX_MESSAGES) return this.kick(conn, 4429, 'Rate limited');
+    if (++c.windowCount > RATE_MAX_MESSAGES) return this.kick(c, 4429, 'Rate limited');
 
     if (typeof raw !== 'string' || raw.length > MAX_MESSAGE_BYTES) {
-      return this.strike(c, conn);
+      return this.strike(c);
     }
 
     let msg;
     try {
       msg = clientMessageSchema.parse(JSON.parse(raw));
     } catch {
-      return this.strike(c, conn);
+      return this.strike(c);
     }
 
     switch (msg.t) {
@@ -457,8 +643,9 @@ export class Lobby extends Server {
       case 'challenge':
         return this.challenge(c, msg.tag);
       case 'ping':
-        // Heartbeat: lets the client spot a silently dead socket. Counts
-        // toward the rate limit above, and deliberately touches nothing else.
+        // Heartbeat: lets the client spot a silently dead socket. Usually
+        // answered by the runtime already (see the constructor); this is for a
+        // ping that is spelled differently.
         return this.sendTo(c.id, { t: 'pong' });
     }
   }
@@ -486,26 +673,13 @@ export class Lobby extends Server {
   /** Pair up eligible players, front of the queue first. */
   private matchmake() {
     const now = Date.now();
-    let nextWake = Infinity;
-
     const eligible = this.queue.filter((id) => {
       const c = this.clients.get(id);
-      if (!c || c.status !== 'queued') return false;
-      if (c.cooldownUntil > now) {
-        nextWake = Math.min(nextWake, c.cooldownUntil);
-        return false;
-      }
-      return true;
+      return c?.status === 'queued' && c.cooldownUntil <= now;
     });
 
     for (let i = 0; i + 1 < eligible.length; i += 2) {
       this.createOffer(eligible[i], eligible[i + 1]);
-    }
-
-    // Wake up when the next cooldown expires so those players get offers.
-    if (nextWake !== Infinity) {
-      if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
-      this.cooldownTimer = setTimeout(() => this.matchmake(), nextWake - now + 50);
     }
   }
 
@@ -521,10 +695,10 @@ export class Lobby extends Server {
     ca.offerId = id;
     cb.status = 'offered';
     cb.offerId = id;
-    const timer = setTimeout(() => this.resolveOffer(id, null, false), OFFER_TTL_MS);
     // A challenger has implicitly accepted their own request.
-    const accepted = new Set<string>(kind === 'challenge' ? [a] : []);
-    this.offers.set(id, { id, kind, players: [a, b], prevStatus, accepted, timer });
+    const accepted = kind === 'challenge' ? [a] : [];
+    const expiresAt = Date.now() + OFFER_TTL_MS;
+    this.offers.set(id, { id, kind, players: [a, b], prevStatus, accepted, expiresAt });
     const base = { t: 'offer', expiresInMs: OFFER_TTL_MS, kind } as const;
     this.sendTo(a, { ...base, opponent: cb.me, fromMe: kind === 'challenge' });
     this.sendTo(b, { ...base, opponent: ca.me, fromMe: false });
@@ -543,7 +717,7 @@ export class Lobby extends Server {
     if (target.status === 'playing' || target.status === 'offered') {
       return this.sendTo(c.id, { t: 'challenge_failed', reason: 'busy' });
     }
-    if ((c.challengeBlocks.get(tag) ?? 0) > now) {
+    if ((c.challengeBlocks[tag] ?? 0) > now) {
       return this.sendTo(c.id, { t: 'challenge_failed', reason: 'cooldown' });
     }
     c.challengesSent = c.challengesSent.filter((t) => now - t < CHALLENGE_WINDOW_MS);
@@ -563,8 +737,8 @@ export class Lobby extends Server {
       return;
     }
     if (!accept) return this.resolveOffer(offer.id, c.id, false);
-    offer.accepted.add(c.id);
-    if (offer.accepted.size === 2) return this.startMatch(offer);
+    if (!offer.accepted.includes(c.id)) offer.accepted.push(c.id);
+    if (offer.accepted.length === 2) return this.startMatch(offer);
     this.sendTo(c.id, { t: 'offer_pending' });
   }
 
@@ -576,8 +750,7 @@ export class Lobby extends Server {
   private resolveOffer(offerId: string, declinerId: string | null, declinerGone: boolean) {
     const offer = this.offers.get(offerId);
     if (!offer) return;
-    clearTimeout(offer.timer);
-    this.offers.delete(offerId);
+    this.forgetOffer(offerId);
 
     if (offer.kind === 'challenge') return this.resolveChallenge(offer, declinerId);
 
@@ -585,7 +758,7 @@ export class Lobby extends Server {
       const c = this.clients.get(id);
       if (!c) continue;
       c.offerId = null;
-      const isDecliner = declinerId === id || (declinerId === null && !offer.accepted.has(id));
+      const isDecliner = declinerId === id || (declinerId === null && !offer.accepted.includes(id));
       if (isDecliner) {
         if (declinerGone) continue; // closing connection — onClose removes it
         c.status = 'queued';
@@ -628,7 +801,13 @@ export class Lobby extends Server {
     const challenger = this.clients.get(challengerId);
     const target = this.clients.get(targetId);
     if (challenger && target && declinerId !== challengerId) {
-      challenger.challengeBlocks.set(target.me.tag, Date.now() + CHALLENGE_COOLDOWN_MS);
+      const now = Date.now();
+      challenger.challengeBlocks = {
+        ...Object.fromEntries(
+          Object.entries(challenger.challengeBlocks).filter(([, until]) => until > now)
+        ),
+        [target.me.tag]: now + CHALLENGE_COOLDOWN_MS,
+      };
     }
     this.broadcastLobby();
     this.sendQueuePositions();
@@ -638,8 +817,7 @@ export class Lobby extends Server {
   // ── matches ──────────────────────────────────────────────────────────────
 
   private startMatch(offer: PendingOffer) {
-    clearTimeout(offer.timer);
-    this.offers.delete(offer.id);
+    this.forgetOffer(offer.id);
     const [a, b] = offer.players;
     const ca = this.clients.get(a);
     const cb = this.clients.get(b);
@@ -648,19 +826,18 @@ export class Lobby extends Server {
     const match: Match = {
       id: crypto.randomUUID(),
       seats: [
-        { id: a, token: ca.token, me: ca.me, awayUntil: null, awayTimer: null },
-        { id: b, token: cb.token, me: cb.me, awayUntil: null, awayTimer: null },
+        { id: a, token: ca.token, me: ca.me, awayUntil: null },
+        { id: b, token: cb.token, me: cb.me, awayUntil: null },
       ],
-      state: this.name === ROOMS.snakes ? newSnlGame(2, SNL_ONLINE_RULES) : newGame(),
+      state: this.room === ROOMS.snakes ? newSnlGame(2, SNL_ONLINE_RULES) : newGame(),
       rematchVotes: new Set(),
-      turnTimer: null,
       turnDeadline: null,
     };
     this.matches.set(match.id, match);
     this.removeFromQueue(a);
     this.removeFromQueue(b);
 
-    this.startTurnTimer(match);
+    this.startTurnClock(match);
     this.saveMatch(match);
     this.seat(a, match, cb.me, 0);
     this.seat(b, match, ca.me, 1);
@@ -691,34 +868,25 @@ export class Lobby extends Server {
   /** Send to both seats (no-op for a seat whose player is away). */
   private sendMatch(m: Match, msg: ServerMessage) {
     const raw = JSON.stringify(msg);
-    for (const s of m.seats) if (!isAway(s)) this.sendRaw(this.getConnection(s.id), raw);
+    for (const s of m.seats) if (!isAway(s)) this.sendRaw(this.sockets.get(s.id), raw);
   }
 
-  // ── turn timer ───────────────────────────────────────────────────────────
+  // ── turn clock ───────────────────────────────────────────────────────────
 
   private turnMsLeft(m: Match): number | null {
     return m.turnDeadline === null ? null : Math.max(0, m.turnDeadline - Date.now());
   }
 
-  private stopTurnTimer(m: Match) {
-    if (m.turnTimer) clearTimeout(m.turnTimer);
-    m.turnTimer = null;
-    m.turnDeadline = null;
+  /** (Re)start the clock for whoever moves now. Paused while a player is away. */
+  private startTurnClock(m: Match) {
+    const paused = m.state.over || m.seats.some(isAway);
+    m.turnDeadline = paused ? null : Date.now() + (isSnl(m.state) ? SNL_TURN_MS : TURN_MS);
   }
 
-  /** (Re)start the clock for whoever moves now. Paused while a player is away. */
-  private startTurnTimer(m: Match) {
-    this.stopTurnTimer(m);
-    if (m.state.over || m.seats.some(isAway)) return;
-    const ms = isSnl(m.state) ? SNL_TURN_MS : TURN_MS;
-    m.turnDeadline = Date.now() + ms;
-    m.turnTimer = setTimeout(() => {
-      m.turnTimer = null;
-      const s = m.state;
-      if (this.matches.get(m.id) !== m || s.over) return;
-      if (isSnl(s)) this.commitRoll(m, true);
-      else this.commitMove(m, chooseMove(s, 'easy'), true);
-    }, ms);
+  /** The turn ran out: the server moves for the idle player. */
+  private playForIdle(m: Match) {
+    if (isSnl(m.state)) this.commitRoll(m, true);
+    else this.commitMove(m, chooseMove(m.state, 'easy'), true);
   }
 
   // ── reconnects ───────────────────────────────────────────────────────────
@@ -731,30 +899,15 @@ export class Lobby extends Server {
     return null;
   }
 
-  /** Mark `seat` away and release it (ending the match) at `until`. */
-  private holdSeatUntil(m: Match, seat: Seat, until: number) {
-    if (seat.awayTimer) clearTimeout(seat.awayTimer);
+  /** Player dropped: keep their seat until `until` (runDue ends the match then), pause the clock. */
+  private holdSeat(m: Match, seat: Seat, until: number) {
     seat.awayUntil = until;
-    seat.awayTimer = setTimeout(
-      () => {
-        seat.awayTimer = null;
-        this.endMatch(m.id, seat.id, 'opponent_disconnected');
-      },
-      Math.max(0, until - Date.now())
-    );
-  }
-
-  /** Player dropped: keep their seat for RECONNECT_GRACE_MS, pause the clock. */
-  private holdSeat(m: Match, id: string) {
-    const side = this.sideOf(m, id);
-    if (side === -1) return;
-    this.holdSeatUntil(m, m.seats[side], Date.now() + RECONNECT_GRACE_MS);
-    this.stopTurnTimer(m);
-    const other = m.seats[1 - side];
+    m.turnDeadline = null;
+    const other = m.seats[0] === seat ? m.seats[1] : m.seats[0];
     // If both dropped (one flaky network, a blip on the server's side), both
     // seats are held — each player gets their own grace period to come back.
     if (!isAway(other)) {
-      this.sendTo(other.id, { t: 'opponent_away', graceMs: RECONNECT_GRACE_MS });
+      this.sendTo(other.id, { t: 'opponent_away', graceMs: Math.max(0, until - Date.now()) });
     }
     this.saveMatch(m);
   }
@@ -762,8 +915,6 @@ export class Lobby extends Server {
   /** The same player is back in time: give them their seat and continue. */
   private resumeSeat(id: string, m: Match, side: PlayerId) {
     const seat = m.seats[side];
-    if (seat.awayTimer) clearTimeout(seat.awayTimer);
-    seat.awayTimer = null;
     seat.awayUntil = null;
     seat.id = id;
     const c = this.clients.get(id);
@@ -772,7 +923,7 @@ export class Lobby extends Server {
       c.matchId = m.id;
     }
     const other = m.seats[1 - side];
-    this.startTurnTimer(m);
+    this.startTurnClock(m);
     this.saveMatch(m);
     this.seat(id, m, other.me, side);
     if (m.rematchVotes.has(voteKey(other))) {
@@ -829,7 +980,7 @@ export class Lobby extends Server {
     const next = applyRoll(s, rollDice(s.rules.dice));
     if (next === s) return;
     m.state = next;
-    this.startTurnTimer(m);
+    this.startTurnClock(m);
     this.saveMatch(m);
     this.sendMatch(m, { t: 'snl_state', state: next, auto, turnMs: this.turnMsLeft(m) });
   }
@@ -841,7 +992,7 @@ export class Lobby extends Server {
     const result = applyMove(s, edge);
     if (!result) return false;
     m.state = result.next;
-    this.startTurnTimer(m);
+    this.startTurnClock(m);
     this.saveMatch(m);
     this.sendMatch(m, {
       t: 'move_applied',
@@ -882,7 +1033,7 @@ export class Lobby extends Server {
     m.state = freshLike(m.state);
     m.rematchVotes.clear();
     m.seats.reverse();
-    this.startTurnTimer(m);
+    this.startTurnClock(m);
     this.saveMatch(m);
     m.seats.forEach((s, i) => this.seat(s.id, m, m.seats[1 - i].me, i as PlayerId));
   }
@@ -891,19 +1042,13 @@ export class Lobby extends Server {
   private endMatch(matchId: string, leaverId: string, reason: 'opponent_left' | 'opponent_disconnected') {
     const m = this.matches.get(matchId);
     if (!m) return;
-    this.matches.delete(matchId);
     this.forgetMatch(matchId);
-    this.stopTurnTimer(m);
     for (const s of m.seats) {
-      if (s.awayTimer) clearTimeout(s.awayTimer);
-      const wasAway = isAway(s);
-      s.awayTimer = null;
-      s.awayUntil = null;
       const c = this.clients.get(s.id);
       if (!c || c.matchId !== matchId) continue;
       c.matchId = null;
       c.status = 'idle';
-      if (s.id !== leaverId && !wasAway) this.sendTo(s.id, { t: 'match_ended', reason });
+      if (s.id !== leaverId && !isAway(s)) this.sendTo(s.id, { t: 'match_ended', reason });
     }
     this.broadcastLobby();
   }

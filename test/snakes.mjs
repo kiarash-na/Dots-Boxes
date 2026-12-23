@@ -5,69 +5,24 @@
 // a full game to the finish, rematch with sides swapped, reconnect-and-resume,
 // and the turn clock rolling for an idle player.
 
-// BASE_URL: the app under test, e.g. https://dots-boxes-app.….workers.dev
-const ORIGIN = process.env.BASE_URL ?? 'http://localhost:3000';
-const BASE = `${ORIGIN.replace(/^http/, 'ws')}/parties/lobby`;
+import { assert, run, sleep, TestClient } from './lib.mjs';
+
 const SLOW = process.env.SMOKE_SLOW === '1';
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-let failures = 0;
-function assert(cond, label) {
-  if (cond) console.log(`  ✓ ${label}`);
-  else {
-    failures++;
-    console.error(`  ✗ ${label}`);
-  }
-}
+const player = (tag, room = 'snakes', token = null) =>
+  new TestClient(tag, { room, token, initial: tag[0] });
 
-class Client {
-  constructor(tag, room = 'snakes', token = null) {
-    this.tag = tag;
-    this.backlog = [];
-    this.waiters = [];
-    const q = new URLSearchParams({ initial: tag[0] });
-    if (token) q.set('token', token);
-    this.ws = new WebSocket(`${BASE}/${room}?${q}`, { headers: { Origin: ORIGIN } });
-    this.opened = new Promise((res, rej) => {
-      this.ws.addEventListener('open', res, { once: true });
-      this.ws.addEventListener('error', rej, { once: true });
-    });
-    this.closed = new Promise((res) => this.ws.addEventListener('close', res, { once: true }));
-    this.ws.addEventListener('message', (ev) => {
-      const msg = JSON.parse(ev.data);
-      const i = this.waiters.findIndex((w) => w.type === msg.t);
-      if (i !== -1) {
-        const [w] = this.waiters.splice(i, 1);
-        clearTimeout(w.timer);
-        w.resolve(msg);
-      } else this.backlog.push(msg);
-    });
-  }
-  send(obj) {
-    this.ws.send(JSON.stringify(obj));
-  }
-  waitFor(type, timeoutMs = 8000) {
-    const i = this.backlog.findIndex((m) => m.t === type);
-    if (i !== -1) return Promise.resolve(this.backlog.splice(i, 1)[0]);
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`${this.tag}: timeout waiting for "${type}"`)), timeoutMs);
-      this.waiters.push({ type, resolve, timer });
-    });
-  }
-  drop(type) {
-    this.backlog = this.backlog.filter((m) => m.t !== type);
-  }
-  close() {
-    this.ws.close();
-    return Promise.race([this.closed, sleep(500)]);
-  }
-}
+/** Close and wait for the server to notice. */
+const leave = (client) => {
+  client.close();
+  return Promise.race([client.closed, sleep(500)]);
+};
 
 const token = () => crypto.randomUUID();
 
 async function pair(ta = token(), tb = token()) {
-  const a = new Client('A1', 'snakes', ta);
-  const b = new Client('B2', 'snakes', tb);
+  const a = player('A1', 'snakes', ta);
+  const b = player('B2', 'snakes', tb);
   await Promise.all([a.opened, b.opened]);
   await Promise.all([a.waitFor('welcome'), b.waitFor('welcome')]);
   a.send({ t: 'enqueue' });
@@ -82,15 +37,15 @@ async function pair(ta = token(), tb = token()) {
 async function main() {
   console.log('— separate lobbies per game —');
   {
-    const dots = new Client('D1', 'global');
+    const dots = player('D1', 'global');
     await dots.opened;
     await dots.waitFor('welcome');
-    const snake = new Client('S1', 'snakes');
+    const snake = player('S1', 'snakes');
     await snake.opened;
     await snake.waitFor('welcome');
     const lobby = await snake.waitFor('lobby');
     assert(!lobby.players.some((p) => p.initial === 'D'), "a Dots & Boxes player isn't in the snakes lobby");
-    await Promise.all([dots.close(), snake.close()]);
+    await Promise.all([leave(dots), leave(snake)]);
   }
 
   console.log('— matchmaking starts a snakes match —');
@@ -142,10 +97,10 @@ async function main() {
   assert(na.state.turn === 0 && !na.state.over, `fresh board (last winner was side ${winner})`);
 
   console.log('— a dropped player resumes their seat —');
-  await a.close();
+  await leave(a);
   const away = await b.waitFor('opponent_away');
   assert(away.graceMs > 80_000, 'opponent told A is away, seat held');
-  const a2 = new Client('A1', 'snakes', ta);
+  const a2 = player('A1', 'snakes', ta);
   await a2.opened;
   const w = await a2.waitFor('welcome');
   assert(w.resumed === true, 'welcome says resumed');
@@ -162,13 +117,7 @@ async function main() {
   a2.send({ t: 'leave_match' });
   const ended = await b.waitFor('match_ended');
   assert(ended.reason === 'opponent_left', 'leaving ends the match for the other player');
-  await Promise.all([a2.close(), b.close()]);
-
-  console.log(failures ? `\n${failures} FAILED` : '\nALL PASS');
-  process.exit(failures ? 1 : 0);
+  await Promise.all([leave(a2), leave(b)]);
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+await run(main);
